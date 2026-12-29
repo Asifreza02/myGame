@@ -326,6 +326,8 @@ export class GameEngine {
     this.serverStatus = 'WAITING';
     this.connectionState = preferredRole ? 'connecting' : 'idle';
     this.dataStalled = false;
+    this.transport = 'ws';
+    this.networkRttMs = null;
     this.lastSnapshotAt = 0;
     this.localDragonOrbitAngle = 0;
     this.pendingPickups = new Map();
@@ -1014,6 +1016,12 @@ export class GameEngine {
       onDataStallChange: (stalled) => {
         this.dataStalled = Boolean(stalled);
         this.connectionState = stalled ? 'stalled' : 'connected';
+        this.emitState();
+      },
+
+      onTransportChange: (transport, rttMs = null) => {
+        this.transport = transport || 'ws';
+        this.networkRttMs = Number.isFinite(rttMs) ? rttMs : null;
         this.emitState();
       },
 
@@ -1940,6 +1948,16 @@ export class GameEngine {
       return;
     }
     if (event.type === 'ITEM_SPAWNED' && event.item) {
+      if (Array.isArray(this.pickups)) {
+        const existingItem = this.pickups.find((entry) => entry.id === event.item.id);
+        if (existingItem) {
+          Object.assign(existingItem, event.item, { active: true });
+        } else {
+          this.pickups.push({ ...event.item, active: true });
+        }
+      }
+      const existingMesh = this.pickupMeshes.get(event.item.id);
+      if (existingMesh) existingMesh.visible = true;
       if (this.powerUpManager) {
         const existing = this.powerUpManager.resources.get(event.item.id);
         if (existing) {
@@ -2023,6 +2041,10 @@ export class GameEngine {
     } else if (event.type === 'PLAYER_RECONNECTED') {
       this.showToast(`${event.player?.name || 'A hunter'} rejoined the match.`);
     } else if (event.type === 'ITEM_COLLECTED') {
+      if (Array.isArray(this.pickups)) {
+        const picked = this.pickups.find((entry) => entry.id === event.id);
+        if (picked) picked.active = false;
+      }
       const mesh = this.pickupMeshes.get(event.id);
       if (mesh) {
         mesh.visible = false;
@@ -4331,6 +4353,8 @@ export class GameEngine {
       voiceState: this.voiceState,
       connectionState: this.connectionState || 'connecting',
       dataStalled: Boolean(this.dataStalled),
+      transport: this.transport || 'ws',
+      rttMs: this.networkRttMs,
     };
 
     this.onStateChange(snapshot);

@@ -1,4 +1,5 @@
-// WebSocket Network Client for Real-Time Multiplayer Sync
+// Hybrid Network Client: WebRTC DataChannel (UDP unreliable/unordered) for real-time state & movement,
+// with WebSocket (TCP) for signaling, reliable game events, and automatic fallback.
 
 export class NetworkClient {
   constructor(role = 'player', callbacks = {}, room = 'default', matchConfig = {}, playerName = '') {
@@ -21,6 +22,20 @@ export class NetworkClient {
     this.connectionWarningShown = false;
     this.attackSequence = 0;
     this.reconnectToken = this.loadReconnectToken(room);
+
+    // WebRTC UDP DataChannel state
+    this.pc = null;
+    this.udpChannel = null;
+    this.udpReady = false;
+    this.udpUnavailable = false;
+    this.udpOutSeq = 0;
+    this.lastUdpInSeq = 0;
+    this.pendingRemoteCandidates = [];
+    this.remoteDescSet = false;
+    this.udpStatsTimer = null;
+    this.udpRetryTimer = null;
+    this.transport = 'ws';
+    this.udpRttMs = null;
 
     this.connectTimeout = setTimeout(() => {
       this.connectTimeout = null;
@@ -157,9 +172,11 @@ export class NetworkClient {
     ws.onclose = () => {
       if (this.isDestroyed || this.ws !== ws) return;
       this.clearWatchdogs();
+      this.closeUdpChannel();
       const wasConnected = this.connected;
       this.connected = false;
       this.dataStalled = false;
+      this.setTransport('offline');
       if (wasConnected && this.callbacks.onDisconnected) {
         this.callbacks.onDisconnected();
       } else if (!wasConnected && this.callbacks.onConnectionFailed) {
@@ -176,6 +193,234 @@ export class NetworkClient {
     };
   }
 
+  resolveIceConfig() {
+    const custom = process.env.NEXT_PUBLIC_RTC_ICE_SERVERS;
+    if (custom) {
+      try {
+        const parsed = JSON.parse(custom);
+        if (Array.isArray(parsed)) return { iceServers: parsed };
+      } catch (_) {
+        const urls = custom.split(',').map((s) => s.trim()).filter(Boolean);
+        if (urls.length > 0) return { iceServers: [{ urls }] };
+      }
+    }
+    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    const isLocal = !host || ['localhost', '127.0.0.1'].includes(host) || /^192\.168\.|^10\.|^172\.(1[6-9]|2\d|3[0-1])\./.test(host);
+    if (isLocal) {
+      return { iceServers: [] };
+    }
+    return {
+      iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }],
+    };
+  }
+
+  setTransport(nextTransport) {
+    if (this.transport === nextTransport) return;
+    this.transport = nextTransport;
+    this.callbacks.onTransportChange?.(nextTransport, this.udpRttMs);
+  }
+
+  async initUdpChannel() {
+    if (this.isDestroyed || !this.connected || this.udpUnavailable) return;
+    if (typeof RTCPeerConnection === 'undefined') return;
+    this.closeUdpChannel();
+
+    let pc;
+    try {
+      pc = new RTCPeerConnection(this.resolveIceConfig());
+    } catch (err) {
+      console.warn('[UDP] RTCPeerConnection unavailable; using WebSocket:', err?.message || err);
+      return;
+    }
+
+    this.pc = pc;
+    this.remoteDescSet = false;
+    this.pendingRemoteCandidates = [];
+    this.lastUdpInSeq = 0;
+
+    // Unreliable, unordered DataChannel (real UDP/DTLS/SCTP, zero head-of-line blocking)
+    const dc = pc.createDataChannel('udp-fast', {
+      ordered: false,
+      maxRetransmits: 0,
+    });
+    this.udpChannel = dc;
+
+    dc.onopen = () => {
+      if (this.isDestroyed || this.udpChannel !== dc) return;
+      this.udpReady = true;
+      this.setTransport('udp');
+      this.startUdpStatsPolling(pc);
+    };
+
+    dc.onmessage = (event) => {
+      if (this.isDestroyed || this.udpChannel !== dc) return;
+      this.lastMessageAt = Date.now();
+      if (this.dataStalled) {
+        this.dataStalled = false;
+        this.callbacks.onDataStallChange?.(false);
+      }
+      try {
+        const msg = JSON.parse(typeof event.data === 'string' ? event.data : new TextDecoder().decode(event.data));
+        if (msg?.type === 'FAST_STATE' && msg.snapshot && Number.isFinite(msg.snapshot.seq)) {
+          if (msg.snapshot.seq <= this.lastUdpInSeq) return; // Drop out-of-order stale UDP datagram
+          this.lastUdpInSeq = msg.snapshot.seq;
+        }
+        this.handleMessage(msg);
+      } catch (_) {
+        // Safely ignore malformed datagram
+      }
+    };
+
+    dc.onclose = () => {
+      if (this.udpChannel !== dc) return;
+      this.udpReady = false;
+      this.udpRttMs = null;
+      this.setTransport(this.connected ? 'ws' : 'offline');
+      if (!this.isDestroyed && this.connected && !this.udpUnavailable) {
+        this.scheduleUdpRetry();
+      }
+    };
+
+    dc.onerror = () => {
+      // Non-fatal: WebSocket remains active seamlessly
+    };
+
+    pc.onicecandidate = (event) => {
+      if (this.isDestroyed || this.pc !== pc || !event.candidate) return;
+      this.send({
+        type: 'RTC_SIGNAL',
+        kind: 'candidate',
+        candidate: event.candidate.candidate,
+        mid: event.candidate.sdpMid ?? '0',
+      });
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (this.isDestroyed || this.pc !== pc) return;
+      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+        this.udpReady = false;
+        this.udpRttMs = null;
+        this.setTransport(this.connected ? 'ws' : 'offline');
+      }
+    };
+
+    try {
+      const offer = await pc.createOffer();
+      if (this.isDestroyed || this.pc !== pc) return;
+      await pc.setLocalDescription(offer);
+      this.send({
+        type: 'RTC_SIGNAL',
+        kind: 'offer',
+        typeName: 'offer',
+        sdp: pc.localDescription?.sdp || offer.sdp,
+      });
+    } catch (err) {
+      if (!this.isDestroyed && this.pc === pc) {
+        console.warn('[UDP] Offer negotiation failed; staying on WebSocket:', err?.message || err);
+        this.closeUdpChannel();
+        this.scheduleUdpRetry();
+      }
+    }
+  }
+
+  async handleRtcSignal(msg) {
+    if (this.isDestroyed) return;
+    if (msg.kind === 'unavailable') {
+      this.udpUnavailable = true;
+      this.closeUdpChannel();
+      return;
+    }
+    if (msg.kind === 'ready') return;
+    const pc = this.pc;
+    if (!pc) return;
+    try {
+      if ((msg.kind === 'answer' || msg.sdpType === 'answer') && msg.sdp) {
+        await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+        this.remoteDescSet = true;
+        for (const c of this.pendingRemoteCandidates) {
+          try { await pc.addIceCandidate(c); } catch (_) {}
+        }
+        this.pendingRemoteCandidates = [];
+      } else if (msg.kind === 'candidate' && msg.candidate) {
+        const normalizedCandidate = String(msg.candidate).replace(/^a=/, '');
+        const init = {
+          candidate: normalizedCandidate,
+          sdpMid: msg.mid ?? msg.sdpMid ?? '0',
+        };
+        if (!this.remoteDescSet) {
+          this.pendingRemoteCandidates.push(init);
+          return;
+        }
+        await pc.addIceCandidate(init);
+      }
+    } catch (_) {
+      // Ignore transient ICE errors; WebSocket remains active
+    }
+  }
+
+  startUdpStatsPolling(pc) {
+    if (this.udpStatsTimer) clearInterval(this.udpStatsTimer);
+    this.udpStatsTimer = setInterval(async () => {
+      if (this.isDestroyed || this.pc !== pc || !this.udpReady) return;
+      try {
+        const stats = await pc.getStats();
+        let rttMs = null;
+        stats.forEach((report) => {
+          if (report.type === 'candidate-pair' && report.nominated && typeof report.currentRoundTripTime === 'number') {
+            rttMs = Math.round(report.currentRoundTripTime * 1000);
+          }
+        });
+        if (rttMs !== null && rttMs !== this.udpRttMs) {
+          this.udpRttMs = rttMs;
+          this.callbacks.onTransportChange?.(this.transport, rttMs);
+        }
+      } catch (_) {}
+    }, 2000);
+  }
+
+  scheduleUdpRetry() {
+    if (this.isDestroyed || this.udpRetryTimer || this.udpUnavailable) return;
+    this.udpRetryTimer = setTimeout(() => {
+      this.udpRetryTimer = null;
+      if (!this.isDestroyed && this.connected && !this.udpReady) {
+        this.initUdpChannel();
+      }
+    }, 8000);
+  }
+
+  closeUdpChannel() {
+    if (this.udpStatsTimer) {
+      clearInterval(this.udpStatsTimer);
+      this.udpStatsTimer = null;
+    }
+    if (this.udpRetryTimer) {
+      clearTimeout(this.udpRetryTimer);
+      this.udpRetryTimer = null;
+    }
+    this.udpReady = false;
+    this.remoteDescSet = false;
+    this.pendingRemoteCandidates = [];
+    this.udpRttMs = null;
+    if (this.udpChannel) {
+      try {
+        this.udpChannel.onopen = null;
+        this.udpChannel.onmessage = null;
+        this.udpChannel.onclose = null;
+        this.udpChannel.onerror = null;
+        this.udpChannel.close();
+      } catch (_) {}
+      this.udpChannel = null;
+    }
+    if (this.pc) {
+      try {
+        this.pc.onicecandidate = null;
+        this.pc.onconnectionstatechange = null;
+        this.pc.close();
+      } catch (_) {}
+      this.pc = null;
+    }
+  }
+
   scheduleReconnect() {
     if (this.isDestroyed || this.reconnectTimeout) return;
     this.reconnectAttempts++;
@@ -189,6 +434,7 @@ export class NetworkClient {
   destroy() {
     this.isDestroyed = true;
     this.clearWatchdogs();
+    this.closeUdpChannel();
     if (this.connectTimeout) {
       clearTimeout(this.connectTimeout);
       this.connectTimeout = null;
@@ -225,8 +471,14 @@ export class NetworkClient {
           window.history.replaceState(window.history.state, '', url);
         }
         if (this.callbacks.onInitState) this.callbacks.onInitState(msg);
+        this.initUdpChannel();
         break;
 
+      case 'RTC_SIGNAL':
+        this.handleRtcSignal(msg);
+        break;
+
+      case 'FAST_STATE':
       case 'MATCH_STATE':
         if (this.callbacks.onMatchState) this.callbacks.onMatchState(msg.snapshot);
         break;
@@ -358,7 +610,21 @@ export class NetworkClient {
     return false;
   }
 
-  sendPlayerMove(state) { this.send({ type: 'PLAYER_MOVE', state }); }
+  sendFast(data) {
+    const seq = ++this.udpOutSeq;
+    const payload = { ...data, seq };
+    if (this.udpReady && this.udpChannel?.readyState === 'open') {
+      try {
+        this.udpChannel.send(JSON.stringify(payload));
+        return true;
+      } catch (_) {
+        // Fall through to reliable WebSocket seamlessly
+      }
+    }
+    return this.send(payload);
+  }
+
+  sendPlayerMove(state) { this.sendFast({ type: 'PLAYER_MOVE', state }); }
   attack() {
     this.attackSequence += 1;
     this.send({ type: 'KNIFE_ATTACK', attackId: this.attackSequence });

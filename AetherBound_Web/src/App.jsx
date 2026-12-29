@@ -89,6 +89,8 @@ export function App() {
     toastMessage: null,
     connectionState: 'connecting',
     dataStalled: false,
+    transport: 'ws',
+    rttMs: null,
     aiEnabled: true,
     humanSaboteurAvailable: false,
   });
@@ -461,6 +463,8 @@ export function App() {
           voiceState={engineState.voiceState || {}}
           connectionState={engineState.connectionState}
           dataStalled={engineState.dataStalled}
+          transport={engineState.transport}
+          rttMs={engineState.rttMs}
           onToggleVoiceMute={handleToggleVoiceMute}
           onToggleVoiceDeafen={handleToggleVoiceDeafen}
           onTogglePushToTalk={handleTogglePushToTalk}

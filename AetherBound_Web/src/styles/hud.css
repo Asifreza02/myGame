@@ -7505,6 +7505,17 @@
   box-shadow: 0 0 8px rgba(239, 68, 68, 0.85);
 }
 
+.hud-sync-pill.udp {
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.45);
+  background: rgba(8, 28, 18, 0.72);
+}
+
+.hud-sync-pill.udp .sync-dot {
+  background: #22c55e;
+  box-shadow: 0 0 8px rgba(34, 197, 94, 0.85);
+}
+
 @keyframes sync-dot-pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.45; transform: scale(0.8); }

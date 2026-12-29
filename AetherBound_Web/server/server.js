@@ -19,6 +19,7 @@ import { BIOME_RESOURCES, RESOURCE_DEFINITIONS, RESOURCE_YIELDS, getWeatherState
 import { MATCH_MODES, normalizeMatchConfig, PLAYER_SLOT_THEMES, MAX_MATCH_PLAYERS } from '../src/game/data/matchModes.js';
 import { SimplexNoise, getBiomeWeights } from '../src/game/noise.js';
 import { GAME_CONFIG } from '../src/game/config.js';
+import { ServerUdpPeer, loadNodeDataChannel, isUdpAvailable } from './udpChannel.js';
 
 const app = express();
 const server = http.createServer(app);
@@ -27,15 +28,36 @@ const PORT = process.env.GAME_SERVER_PORT || process.env.PORT || 3001;
 const MAX_PLAYERS = MAX_MATCH_PLAYERS; // Maximum 5 players per game room
 const SERVER_TICK_MS = 50;
 const STATE_BROADCAST_MS = 100;
+const FAST_STATE_BROADCAST_MS = 50;
 const RECONNECT_GRACE_MS = 30_000;
 const DRAGON_REWARD_POLICY = process.env.DRAGON_REWARD_POLICY || 'final-blow';
 const WORLD_RADIUS = GAME_CONFIG.WORLD.RADIUS;
 
-app.get('/health', (_req, res) => res.status(200).json({ status: 'ok', maxPlayers: MAX_PLAYERS }));
+loadNodeDataChannel().then((ndc) => {
+  if (ndc) {
+    console.log(`[UDP] WebRTC DataChannel transport ready (libdatachannel ${ndc.getLibraryVersion?.() || 'ok'})`);
+  }
+});
+
+app.get('/health', (_req, res) => {
+  let udpClients = 0;
+  for (const room of rooms.values()) {
+    for (const peer of room.udpPeers.values()) {
+      if (peer.isOpen()) udpClients++;
+    }
+  }
+  res.status(200).json({
+    status: 'ok',
+    maxPlayers: MAX_PLAYERS,
+    udpSupported: isUdpAvailable(),
+    udpClients,
+  });
+});
 
 const safeSend = (ws, payload) => {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
 };
+const round2 = (value) => (Number.isFinite(value) ? Math.round(value * 100) / 100 : 0);
 const clamp = (value, min, max) => Math.min(max, Math.max(min, Number(value) || 0));
 const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
 const clampToWorld = (x, z) => {
@@ -61,6 +83,7 @@ class GameRoom {
       playerCombat: this.mode.playerCombat,
     };
     this.clients = new Map();
+    this.udpPeers = new Map();
     this.players = new Map();
     this.state = 'LOBBY';
     this.worldNoise = new SimplexNoise(this.seed);
@@ -90,6 +113,8 @@ class GameRoom {
     this.interval = null;
     this.matchStartedAt = null;
     this.lastBroadcast = 0;
+    this.lastFastBroadcast = 0;
+    this.udpBroadcastSeq = 0;
     this.pendingKnifeAttacks = [];
     this.knifeFlushTimer = null;
     this.dragonAttackSequence = 0;
@@ -576,6 +601,39 @@ class GameRoom {
     };
   }
 
+  fastSnapshot() {
+    const now = Date.now();
+    return {
+      seq: ++this.udpBroadcastSeq,
+      transport: 'udp',
+      room: this.id,
+      state: this.state,
+      matchConfig: this.matchConfig,
+      players: [...this.players.values()].map((player) => {
+        const pub = this.publicPlayer(player);
+        pub.x = round2(pub.x);
+        pub.y = round2(pub.y);
+        pub.z = round2(pub.z);
+        pub.ry = round2(pub.ry);
+        pub.pitch = round2(pub.pitch);
+        return pub;
+      }),
+      hazards: this.hazards.map((hazard) => ({ ...hazard, x: round2(hazard.x), y: round2(hazard.y), z: round2(hazard.z) })),
+      traps: this.traps ? this.traps.map((trap) => ({ ...trap, x: round2(trap.x), y: round2(trap.y), z: round2(trap.z), armed: now >= trap.armedAt })) : [],
+      mobs: this.mobs ? this.mobs.map((mob) => ({ ...mob, x: round2(mob.x), y: round2(mob.y), z: round2(mob.z), ry: round2(mob.ry) })) : [],
+      dragon: {
+        ...this.dragon,
+        x: round2(this.dragon.x),
+        y: round2(this.dragon.y),
+        z: round2(this.dragon.z),
+        ry: round2(this.dragon.ry),
+        altitude: round2(this.dragon.altitude),
+      },
+      dragonRewardPolicy: this.dragonRewardPolicy,
+      weather: getWeatherState(this.matchStartedAt ? (now - this.matchStartedAt) / 1000 : 0),
+    };
+  }
+
   applyStatusEffect(player, effect) {
     if (!player || !player.alive) return;
     const now = Date.now();
@@ -998,9 +1056,38 @@ class GameRoom {
 
   broadcastState() {
     const now = Date.now();
-    if (now - this.lastBroadcast < STATE_BROADCAST_MS) return;
-    this.lastBroadcast = now;
-    this.broadcast({ type: 'MATCH_STATE', snapshot: this.snapshot() });
+    const canSendFast = now - this.lastFastBroadcast >= FAST_STATE_BROADCAST_MS;
+    const canSendFull = now - this.lastBroadcast >= STATE_BROADCAST_MS;
+    if (!canSendFast && !canSendFull) return;
+
+    let fastPayload = null;
+    let fullPayload = null;
+    let sentFast = false;
+    let sentFull = false;
+
+    for (const [socket] of this.clients) {
+      const udpPeer = this.udpPeers.get(socket);
+      if (udpPeer?.isOpen()) {
+        if (!canSendFast) continue;
+        if (!fastPayload) {
+          fastPayload = JSON.stringify({ type: 'FAST_STATE', snapshot: this.fastSnapshot() });
+        }
+        if (udpPeer.send(fastPayload)) {
+          sentFast = true;
+          continue;
+        }
+      }
+      // Fallback to WebSocket MATCH_STATE for clients without an active UDP DataChannel
+      if (!canSendFull) continue;
+      if (!fullPayload) {
+        fullPayload = { type: 'MATCH_STATE', snapshot: this.snapshot() };
+      }
+      safeSend(socket, fullPayload);
+      sentFull = true;
+    }
+
+    if (sentFast || canSendFast) this.lastFastBroadcast = now;
+    if (sentFull || canSendFull) this.lastBroadcast = now;
   }
 
   finish(winnerId, reason, kind = 'survival') {
@@ -2703,6 +2790,10 @@ class GameRoom {
     const player = this.players.get(id);
     if (!player || !message || typeof message.type !== 'string') return;
     if (message.type === 'PLAYER_MOVE' && this.state === 'ACTIVE' && player.alive) {
+      if (Number.isFinite(message.seq)) {
+        if (message.seq <= (player.lastMoveSeq || 0)) return;
+        player.lastMoveSeq = message.seq;
+      }
       const state = message.state || {};
       const now = Date.now();
       if (player.freezeUntil && now < player.freezeUntil) {
@@ -2927,6 +3018,10 @@ class GameRoom {
       this.broadcastState();
       return;
     }
+    if (message.type === 'RTC_SIGNAL') {
+      this.handleRtcSignal(ws, id, message);
+      return;
+    }
     if (message.type === 'VOICE_SIGNAL') {
       const targetId = String(message.targetId || '');
       if (!targetId || targetId === id) return;
@@ -2959,7 +3054,68 @@ class GameRoom {
     }
   }
 
+  handleRtcSignal(ws, playerId, message) {
+    if (!isUdpAvailable()) {
+      safeSend(ws, { type: 'RTC_SIGNAL', kind: 'unavailable' });
+      return;
+    }
+    const kind = message.kind || message.type;
+    if (kind === 'close') {
+      this.closeUdpPeer(ws);
+      return;
+    }
+
+    let peer = this.udpPeers.get(ws);
+    if (kind === 'offer' && peer) {
+      // Fresh renegotiation offer replaces prior peer cleanly
+      this.closeUdpPeer(ws);
+      peer = null;
+    }
+    if (!peer) {
+      try {
+        peer = new ServerUdpPeer({
+          peerId: playerId,
+          onSignal: (signal) => {
+            if (this.clients.has(ws)) {
+              safeSend(ws, { type: 'RTC_SIGNAL', ...signal });
+            }
+          },
+          onMessage: (udpMsg) => {
+            if (this.clients.has(ws)) {
+              this.handle(ws, udpMsg);
+            }
+          },
+          onOpen: () => {
+            if (this.clients.has(ws)) {
+              safeSend(ws, { type: 'RTC_SIGNAL', kind: 'ready', transport: 'udp' });
+            }
+          },
+          onClose: () => {
+            if (this.udpPeers.get(ws) === peer) {
+              this.udpPeers.delete(ws);
+            }
+          },
+        });
+        this.udpPeers.set(ws, peer);
+      } catch (err) {
+        console.warn(`[UDP] Could not initialize peer for ${playerId}:`, err?.message || err);
+        safeSend(ws, { type: 'RTC_SIGNAL', kind: 'unavailable' });
+        return;
+      }
+    }
+
+    peer.handleSignal(message);
+  }
+
+  closeUdpPeer(ws) {
+    const peer = this.udpPeers.get(ws);
+    if (!peer) return;
+    this.udpPeers.delete(ws);
+    peer.close();
+  }
+
   removeClient(ws) {
+    this.closeUdpPeer(ws);
     const id = this.clients.get(ws);
     if (!id) return;
     this.broadcast({ type: 'VOICE_PEER_LEFT', playerId: id }, ws);
@@ -2992,6 +3148,8 @@ class GameRoom {
     clearInterval(this.interval);
     clearTimeout(this.emptyRoomTimer);
     clearTimeout(this.knifeFlushTimer);
+    for (const peer of this.udpPeers.values()) peer.close();
+    this.udpPeers.clear();
     for (const player of this.players.values()) clearTimeout(player.reconnectTimer);
   }
 }

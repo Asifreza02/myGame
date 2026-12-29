@@ -22,6 +22,8 @@ export function TopHudComponent({
   voiceState = {},
   connectionState = 'connecting',
   dataStalled = false,
+  transport = 'ws',
+  rttMs = null,
   onToggleVoiceMute,
   onToggleVoiceDeafen,
   onTogglePushToTalk,
@@ -73,8 +75,8 @@ export function TopHudComponent({
           {biome && <span className="biome-tag desktop-only" title={biome.name}>🌲 {biome.name.split(' ')[0]}</span>}
         </div>
 
-        {/* Non-blocking Network Sync / Offline Play Pill */}
-        {isSyncDegraded && (
+        {/* Non-blocking Network Sync / UDP Transport Pill */}
+        {isSyncDegraded ? (
           <div
             id="network-sync-pill"
             className={`hud-panel hud-sync-pill ${connectionState === 'offline' ? 'offline' : 'reconnecting'}`}
@@ -84,7 +86,16 @@ export function TopHudComponent({
             <span className="sync-dot" aria-hidden="true" />
             <span className="sync-label">{syncLabel}</span>
           </div>
-        )}
+        ) : transport === 'udp' ? (
+          <div
+            id="network-transport-pill"
+            className="hud-panel hud-sync-pill udp"
+            title={`WebRTC DataChannel (UDP unreliable/unordered)${Number.isFinite(rttMs) ? ` · ${rttMs}ms RTT` : ''}`}
+          >
+            <span className="sync-dot" aria-hidden="true" />
+            <span className="sync-label">{Number.isFinite(rttMs) ? `UDP ${rttMs}ms` : 'UDP'}</span>
+          </div>
+        ) : null}
 
         {/* Weather Indicator */}
         <div className="hud-panel weather-panel" title={`${todName || 'Clear Skies'} (${environment.weather?.secondsUntilChange || 0}s remaining)`}>
