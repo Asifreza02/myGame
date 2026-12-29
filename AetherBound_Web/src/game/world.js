@@ -113,7 +113,7 @@ export class WorldManager {
         asset,
         category: 'rocks',
         biome: 'VOLCANIC',
-        tint: 0x403b3b,
+        tint: 0x625d63,
       })),
     ];
 
@@ -465,12 +465,12 @@ export class WorldManager {
       const wx = worldOriginX + lx;
       const wz = worldOriginZ + lz;
 
-      if (Math.sqrt(wx * wx + wz * wz) > 25) {
+      if (Math.sqrt(wx * wx + wz * wz) > 44) {
         const wy = this.getHeightAt(wx, wz);
         if (wy > this.waterLevel + 0.2) {
-          const rx = 5.0 + rng() * 6.0;
-          const ry = 4.0 + rng() * 5.0;
-          const rz = 5.0 + rng() * 6.0;
+          const rx = 2.4 + rng() * 2.8;
+          const ry = 1.9 + rng() * 2.4;
+          const rz = 2.4 + rng() * 2.8;
           const rockModels = this.environmentModels.rocks[dominantBiome.id] || [];
           let fallbackRockMaterial = this.bigRockMat;
           if (dominantBiome === BIOMES.DESERT) fallbackRockMaterial = this.desertRockMat;

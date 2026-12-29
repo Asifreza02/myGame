@@ -82,24 +82,15 @@ export function TopHudComponent({
           </button>
         </div>
 
-        {/* Minimal Dragon Boss Indicator */}
-        <div className="hud-panel dragon-status" aria-live="polite" title={`Dragon Boss: ${dragonHealth}/${dragonMaxHealth} HP`}>
-          <div className="dragon-health-track">
-            <div className="dragon-health-fill" style={{ width: `${dragonHealthPct}%` }} />
+        {/* Show compact badge only after the dragon is defeated (live HP uses the boss bar below) */}
+        {dragon.alive === false && (
+          <div className="hud-panel dragon-status dragon-slain" aria-live="polite" title="Ignis has been defeated">
+            <div className="dragon-status-row">
+              <span className="dragon-icon">🐉</span>
+              <span className="dragon-health-value" style={{ color: '#4ade80' }}>SLAIN</span>
+            </div>
           </div>
-          <div className="dragon-status-row">
-            <span className="dragon-icon">🐉</span>
-            <span className="dragon-health-value">{dragonHealth}</span>
-            {dragon.alive !== false && (
-              <span className={`dragon-flight-badge ${dragon.flightPhase === 'GROUNDED' ? 'grounded' : 'aerial'}`}>
-                {dragon.flightPhase === 'GROUNDED'
-                  ? `⬇ ${dragon.flightPhaseTimer ?? 25}s`
-                  : `🦅 ${dragon.flightPhaseTimer ?? 60}s`}
-              </span>
-            )}
-          </div>
-          {dragon.attack && <strong className="dragon-telegraph-copy">⚠ {dragon.attack.name}</strong>}
-        </div>
+        )}
 
         {/* Zombie Threat Radar */}
         {nearbyZombies && nearbyZombies.length > 0 && (

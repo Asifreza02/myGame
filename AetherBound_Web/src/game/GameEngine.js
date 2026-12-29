@@ -51,6 +51,20 @@ const _scratchTargetPos = new THREE.Vector3();
 const _scratchToTarget = new THREE.Vector3();
 const _scratchProj = new THREE.Vector3();
 
+function stripBotSuffix(name) {
+  return String(name || 'Survivor').replace(/\s*\(bot\)\s*$/i, '').trim() || 'Survivor';
+}
+
+function drawOutlinedText(ctx, text, x, y, fillStyle = '#ffffff', strokeStyle = 'rgba(0, 0, 0, 0.85)', lineWidth = 3.5) {
+  ctx.lineJoin = 'round';
+  ctx.miterLimit = 2;
+  ctx.strokeStyle = strokeStyle;
+  ctx.lineWidth = lineWidth;
+  ctx.strokeText(text, x, y);
+  ctx.fillStyle = fillStyle;
+  ctx.fillText(text, x, y);
+}
+
 function drawPlayerNameplate(canvas, ctx, name, health, maxHealth, color = '#00f0ff', isAlive = true, isBot = false, isSpeaking = false, isMuted = false) {
   const w = canvas.width;
   const h = canvas.height;
@@ -61,93 +75,101 @@ function drawPlayerNameplate(canvas, ctx, name, health, maxHealth, color = '#00f
     ctx.shadowColor = '#00ff88';
     ctx.shadowBlur = 12;
   }
-  ctx.fillStyle = 'rgba(8, 16, 24, 0.9)';
+  ctx.fillStyle = 'rgba(8, 16, 26, 0.86)';
   ctx.strokeStyle = isSpeaking ? '#00ff88' : (color || '#00f0ff');
-  ctx.lineWidth = isSpeaking ? 3.5 : 3;
+  ctx.lineWidth = isSpeaking ? 3.5 : 2.5;
   ctx.beginPath();
   ctx.roundRect(4, 4, w - 8, h - 8, 12);
   ctx.fill();
   ctx.stroke();
-  ctx.shadowBlur = 0; // Clear shadow
+  ctx.shadowBlur = 0;
 
   // Color Indicator Dot
   ctx.fillStyle = isSpeaking ? '#00ff88' : (color || '#00f0ff');
   ctx.beginPath();
-  ctx.arc(28, 28, 9, 0, Math.PI * 2);
+  ctx.arc(24, 27, 8, 0, Math.PI * 2);
   ctx.fill();
 
-  // Name Text
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 24px sans-serif';
+  // Compute reserved right-side width for BOT badge / voice icon so name never collides
+  const badgeW = isBot ? 48 : (isSpeaking || isMuted ? 28 : 0);
+  const nameX = 40;
+  const maxNameWidth = w - nameX - 18 - (badgeW > 0 ? badgeW + 8 : 0);
+
+  // Name Text (cleanly stripped of duplicate "(BOT)" suffix and ellipsized if too long)
+  ctx.font = 'bold 21px sans-serif';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  const cleanName = String(name || 'Survivor').slice(0, 16);
-  ctx.fillText(cleanName, 46, 28);
-  const textWidth = ctx.measureText(cleanName).width;
+  let displayName = isBot ? stripBotSuffix(name) : String(name || 'Survivor').trim();
+  if (ctx.measureText(displayName).width > maxNameWidth) {
+    while (displayName.length > 2 && ctx.measureText(`${displayName}…`).width > maxNameWidth) {
+      displayName = displayName.slice(0, -1);
+    }
+    displayName = `${displayName.trim()}…`;
+  }
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillText(displayName, nameX, 27);
+  const textWidth = ctx.measureText(displayName).width;
 
-  // Bot badge or Voice Indicator
-  const curBadgeX = 52 + textWidth;
+  // Bot badge or Voice Indicator placed cleanly after name
+  const rightEdge = w - 16;
   if (isBot) {
-    const badgeX = Math.min(w - 70, curBadgeX);
-    ctx.fillStyle = 'rgba(0, 240, 255, 0.22)';
-    ctx.strokeStyle = '#00f0ff';
+    const badgeX = Math.min(rightEdge - badgeW, nameX + textWidth + 10);
+    ctx.fillStyle = 'rgba(0, 240, 255, 0.2)';
+    ctx.strokeStyle = 'rgba(0, 240, 255, 0.85)';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.roundRect(badgeX, 17, 56, 22, 6);
+    ctx.roundRect(badgeX, 16, badgeW, 22, 6);
     ctx.fill();
     ctx.stroke();
     ctx.fillStyle = '#b8fff0';
-    ctx.font = 'bold 12px sans-serif';
+    ctx.font = 'bold 11px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('BOT', badgeX + 28, 28);
+    ctx.fillText('BOT', badgeX + badgeW / 2, 27);
   } else if (isSpeaking) {
-    const badgeX = Math.min(w - 44, curBadgeX);
-    // Draw 3 audio wave bars
+    const badgeX = Math.min(rightEdge - 22, nameX + textWidth + 10);
     ctx.fillStyle = '#00ff88';
-    ctx.fillRect(badgeX, 23, 4, 10);
-    ctx.fillRect(badgeX + 6, 17, 4, 22);
-    ctx.fillRect(badgeX + 12, 20, 4, 16);
+    ctx.fillRect(badgeX, 22, 4, 10);
+    ctx.fillRect(badgeX + 6, 16, 4, 22);
+    ctx.fillRect(badgeX + 12, 19, 4, 16);
   } else if (isMuted) {
-    const badgeX = Math.min(w - 38, curBadgeX);
+    const badgeX = Math.min(rightEdge - 24, nameX + textWidth + 10);
     ctx.fillStyle = '#ff4466';
-    ctx.font = '16px sans-serif';
+    ctx.font = '15px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('🔇', badgeX + 14, 28);
+    ctx.fillText('🔇', badgeX + 12, 27);
   }
 
   // Health Bar
-  const barX = 20;
-  const barY = 48;
-  const barW = w - 40;
-  const barH = 18;
+  const barX = 16;
+  const barY = 47;
+  const barW = w - 32;
+  const barH = 19;
   const maxHp = maxHealth || 100;
   const curHp = Math.max(0, Math.min(maxHp, health ?? maxHp));
   const hpRatio = maxHp > 0 ? curHp / maxHp : 0;
 
   // Track
-  ctx.fillStyle = 'rgba(20, 28, 38, 0.95)';
+  ctx.fillStyle = 'rgba(15, 23, 34, 0.96)';
   ctx.beginPath();
-  ctx.roundRect(barX, barY, barW, barH, 5);
+  ctx.roundRect(barX, barY, barW, barH, 6);
   ctx.fill();
 
   if (isAlive && curHp > 0) {
-    const fillColor = hpRatio > 0.5 ? '#00ff88' : hpRatio > 0.25 ? '#ffaa00' : '#ff3344';
+    const fillColor = hpRatio > 0.5 ? '#10b981' : hpRatio > 0.25 ? '#f59e0b' : '#ef4444';
     ctx.fillStyle = fillColor;
     ctx.beginPath();
-    ctx.roundRect(barX + 1, barY + 1, Math.max(4, (barW - 2) * hpRatio), barH - 2, 4);
+    ctx.roundRect(barX + 1, barY + 1, Math.max(6, (barW - 2) * hpRatio), barH - 2, 5);
     ctx.fill();
 
-    ctx.fillStyle = '#ffffff';
     ctx.font = 'bold 13px sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText(`${Math.ceil(curHp)} / ${maxHp}`, barX + barW / 2, barY + barH / 2);
+    drawOutlinedText(ctx, `${Math.ceil(curHp)} / ${maxHp}`, barX + barW / 2, barY + barH / 2 + 0.5);
   } else {
-    ctx.fillStyle = '#ff4466';
-    ctx.font = 'bold 14px sans-serif';
+    ctx.font = 'bold 13px sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('💀 ELIMINATED', barX + barW / 2, barY + barH / 2);
+    drawOutlinedText(ctx, '💀 ELIMINATED', barX + barW / 2, barY + barH / 2 + 0.5, '#ff6b81');
   }
 }
 
@@ -157,53 +179,52 @@ function drawMobNameplate(canvas, ctx, name, health, maxHealth, tier) {
   ctx.clearRect(0, 0, w, h);
 
   const isFire = tier === 2;
-  const borderColor = isFire ? '#ff5511' : '#22aaff';
+  const borderColor = isFire ? '#ff5511' : '#38bdf8';
 
-  ctx.fillStyle = 'rgba(8, 14, 22, 0.9)';
+  ctx.fillStyle = 'rgba(8, 14, 22, 0.86)';
   ctx.strokeStyle = borderColor;
-  ctx.lineWidth = 3;
+  ctx.lineWidth = 2.5;
   ctx.beginPath();
   ctx.roundRect(4, 4, w - 8, h - 8, 10);
   ctx.fill();
   ctx.stroke();
 
   // Tier Icon Dot
-  ctx.fillStyle = isFire ? '#ff5511' : '#22aaff';
+  ctx.fillStyle = borderColor;
   ctx.beginPath();
-  ctx.arc(24, 24, 8, 0, Math.PI * 2);
+  ctx.arc(22, 23, 7, 0, Math.PI * 2);
   ctx.fill();
 
-  // Mob Name Text with Zombie icon
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 17px sans-serif';
+  // Mob Name Text
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = 'bold 16px sans-serif';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText(`🧟 ${name}`, 38, 24);
+  ctx.fillText(`${isFire ? '🔥' : '💧'} ${name}`, 35, 23);
 
   // Health Bar
   const barX = 14;
-  const barY = 44;
+  const barY = 42;
   const barW = w - 28;
-  const barH = 16;
-  ctx.fillStyle = 'rgba(20, 28, 38, 0.95)';
+  const barH = 17;
+  ctx.fillStyle = 'rgba(15, 23, 34, 0.96)';
   ctx.beginPath();
-  ctx.roundRect(barX, barY, barW, barH, 4);
+  ctx.roundRect(barX, barY, barW, barH, 5);
   ctx.fill();
 
   const pct = Math.max(0, Math.min(1, (health ?? maxHealth) / (maxHealth || 1)));
-  ctx.fillStyle = isFire ? '#ff6622' : '#33ccff';
+  ctx.fillStyle = isFire ? '#ea580c' : '#0ea5e9';
   if (pct > 0) {
     ctx.beginPath();
-    ctx.roundRect(barX, barY, barW * pct, barH, 4);
+    ctx.roundRect(barX + 1, barY + 1, Math.max(5, (barW - 2) * pct), barH - 2, 4);
     ctx.fill();
   }
 
-  // HP Text
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 11px sans-serif';
+  // High-contrast HP Text
+  ctx.font = 'bold 12px sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(`${Math.ceil(health)} / ${maxHealth}`, barX + barW / 2, barY + barH / 2);
+  drawOutlinedText(ctx, `${Math.ceil(health)} / ${maxHealth}`, barX + barW / 2, barY + barH / 2 + 0.5);
 }
 
 function drawDragonNameplate(canvas, ctx, health, maxHealth, flightPhase) {
@@ -214,39 +235,36 @@ function drawDragonNameplate(canvas, ctx, health, maxHealth, flightPhase) {
   const isGrounded = flightPhase === 'GROUNDED';
   const borderColor = isGrounded ? '#ff2a3a' : '#ff7a18';
 
-  // Backdrop
-  ctx.fillStyle = 'rgba(14, 6, 10, 0.94)';
+  // Sleek compact overhead tag (full boss bar lives at top HUD)
+  ctx.fillStyle = 'rgba(16, 6, 10, 0.84)';
   ctx.strokeStyle = borderColor;
-  ctx.lineWidth = 3.5;
+  ctx.lineWidth = 3;
   ctx.beginPath();
-  ctx.roundRect(4, 4, w - 8, h - 8, 12);
+  ctx.roundRect(6, 6, w - 12, h - 12, 12);
   ctx.fill();
   ctx.stroke();
 
-  // Dragon Boss Icon & Title
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 20px sans-serif';
+  ctx.fillStyle = '#fff0e6';
+  ctx.font = 'bold 19px sans-serif';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText('🐉 IGNIS [BOSS]', 18, 26);
+  ctx.fillText('🐉 IGNIS', 20, 29);
 
-  // Flight Phase Badge
   ctx.font = 'bold 13px sans-serif';
   ctx.textAlign = 'right';
   if (isGrounded) {
-    ctx.fillStyle = '#ff3344';
-    ctx.fillText('⬇ GROUNDED (1.25x CRIT)', w - 18, 26);
+    ctx.fillStyle = '#ff5566';
+    ctx.fillText('CRIT 1.25×', w - 20, 29);
   } else {
-    ctx.fillStyle = '#ffbb00';
-    ctx.fillText('🦅 AERIAL PATROL', w - 18, 26);
+    ctx.fillStyle = '#ffcc44';
+    ctx.fillText('AERIAL', w - 20, 29);
   }
 
-  // Health Bar Frame
-  const barX = 16;
+  const barX = 18;
   const barY = 48;
-  const barW = w - 32;
+  const barW = w - 36;
   const barH = 22;
-  ctx.fillStyle = 'rgba(30, 10, 16, 0.95)';
+  ctx.fillStyle = 'rgba(28, 10, 16, 0.96)';
   ctx.beginPath();
   ctx.roundRect(barX, barY, barW, barH, 7);
   ctx.fill();
@@ -257,21 +275,19 @@ function drawDragonNameplate(canvas, ctx, health, maxHealth, flightPhase) {
 
   if (pct > 0) {
     const grad = ctx.createLinearGradient(barX, 0, barX + barW, 0);
-    grad.addColorStop(0, '#ff1a1a');
-    grad.addColorStop(0.5, '#ff6a00');
-    grad.addColorStop(1, '#ffc400');
+    grad.addColorStop(0, '#dc2626');
+    grad.addColorStop(0.5, '#f97316');
+    grad.addColorStop(1, '#facc15');
     ctx.fillStyle = grad;
     ctx.beginPath();
     ctx.roundRect(barX + 2, barY + 2, Math.max(6, (barW - 4) * pct), barH - 4, 5);
     ctx.fill();
   }
 
-  // Exact HP Text
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 13px sans-serif';
+  ctx.font = 'bold 14px sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(`${Math.ceil(curHp)} / ${maxHp} HP`, w / 2, barY + barH / 2);
+  drawOutlinedText(ctx, `${Math.ceil(curHp)} / ${maxHp}`, w / 2, barY + barH / 2 + 0.5);
 }
 
 export class GameEngine {
@@ -423,8 +439,8 @@ export class GameEngine {
 
   initThree() {
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0xa8bdb4);
-    this.scene.fog = new THREE.FogExp2(0xa8bdb4, 0.0022);
+    this.scene.background = new THREE.Color(0x4f93db);
+    this.scene.fog = new THREE.FogExp2(0xbdd9ee, 0.0024);
 
     this.camera = new THREE.PerspectiveCamera(
       65,
@@ -444,15 +460,65 @@ export class GameEngine {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, pixelRatioLimit));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.12;
+    this.renderer.toneMappingExposure = 1.16;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.container.appendChild(this.renderer.domElement);
 
-    this.ambientLight = new THREE.HemisphereLight(0xd9e8e5, 0x53614a, 1.45);
+    // Lightweight procedural Sky Dome (zero external textures, adapts to weather phases)
+    const sunDir = new THREE.Vector3(
+      DAYLIGHT_CONFIG.sunOffset.x,
+      DAYLIGHT_CONFIG.sunOffset.y,
+      DAYLIGHT_CONFIG.sunOffset.z,
+    ).normalize();
+    const skyGeo = new THREE.SphereGeometry(850, 24, 16);
+    const skyMat = new THREE.ShaderMaterial({
+      name: 'aetherbound-sky-dome',
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+      uniforms: {
+        uTopColor: { value: new THREE.Color(0x4f93db) },
+        uHorizonColor: { value: new THREE.Color(0xd4eaf7) },
+        uSunColor: { value: new THREE.Color(0xfff4d6) },
+        uSunDir: { value: sunDir },
+        uSunGlow: { value: 0.9 },
+      },
+      vertexShader: `
+        varying vec3 vWorldDir;
+        void main() {
+          vec4 worldPos = modelMatrix * vec4(position, 1.0);
+          vWorldDir = normalize(position);
+          gl_Position = projectionMatrix * viewMatrix * worldPos;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uTopColor;
+        uniform vec3 uHorizonColor;
+        uniform vec3 uSunColor;
+        uniform vec3 uSunDir;
+        uniform float uSunGlow;
+        varying vec3 vWorldDir;
+        void main() {
+          float h = clamp(vWorldDir.y, 0.0, 1.0);
+          float blend = pow(h, 0.55);
+          vec3 sky = mix(uHorizonColor, uTopColor, blend);
+          float sunDot = max(dot(normalize(vWorldDir), normalize(uSunDir)), 0.0);
+          float halo = pow(sunDot, 16.0) * 0.35 * uSunGlow;
+          float disc = smoothstep(0.9965, 0.999, sunDot) * 0.85 * uSunGlow;
+          sky += uSunColor * (halo + disc);
+          gl_FragColor = vec4(sky, 1.0);
+        }
+      `,
+    });
+    this.skyDome = new THREE.Mesh(skyGeo, skyMat);
+    this.skyDome.frustumCulled = false;
+    this.scene.add(this.skyDome);
+
+    this.ambientLight = new THREE.HemisphereLight(0xd9eefa, 0x566b47, 1.48);
     this.scene.add(this.ambientLight);
 
-    this.sunLight = new THREE.DirectionalLight(0xfff7e2, 2.2);
+    this.sunLight = new THREE.DirectionalLight(0xfff6dd, 2.25);
     this.sunLight.position.set(50, 110, 40);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.width = 1024;
@@ -1151,23 +1217,25 @@ export class GameEngine {
       let remote = this.remotePlayers.get(player.id);
       if (!remote) {
         const group = this.runner.cloneCharacterGroup();
+        this.applyContenderTheme(group, player.colorHex || 0x00f0ff);
         group.traverse((node) => { if (node.isMesh) node.castShadow = true; });
 
         // Ground runic ring in player's slot color
-        const ringGeo = new THREE.RingGeometry(0.72, 0.88, 32);
+        const ringGeo = new THREE.RingGeometry(0.68, 0.84, 32);
         const ringMat = new THREE.MeshBasicMaterial({
           color: player.colorHex || 0x00f0ff,
           transparent: true,
-          opacity: 0.75,
+          opacity: 0.72,
           side: THREE.DoubleSide,
+          depthWrite: false,
         });
         const groundRing = new THREE.Mesh(ringGeo, ringMat);
         groundRing.rotation.x = -Math.PI / 2;
-        groundRing.position.y = 0.05;
+        groundRing.position.y = 0.04;
         group.add(groundRing);
 
         const labelCanvas = document.createElement('canvas');
-        labelCanvas.width = 320;
+        labelCanvas.width = 340;
         labelCanvas.height = 76;
         const context = labelCanvas.getContext('2d');
         const voiceStatus = this.playerVoiceStatus?.get(player.id) || player.voice || {};
@@ -1176,8 +1244,8 @@ export class GameEngine {
         drawPlayerNameplate(labelCanvas, context, player.name, player.health, player.maxHealth, player.color, player.alive, player.isBot, isSpeaking, isMuted);
         const labelTexture = new THREE.CanvasTexture(labelCanvas);
         const label = new THREE.Sprite(new THREE.SpriteMaterial({ map: labelTexture, transparent: true, depthTest: false }));
-        label.position.y = 2.65;
-        label.scale.set(3.2, 0.76, 1);
+        label.position.y = 2.52;
+        label.scale.set(2.1, 0.47, 1);
         group.add(label);
         this.scene.add(group);
         const snapshotTime = performance.now();
@@ -1350,8 +1418,8 @@ export class GameEngine {
     const ctx = canvas.getContext('2d');
     const texture = new THREE.CanvasTexture(canvas);
     const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthTest: false }));
-    sprite.position.set(0, 5.2, 0);
-    sprite.scale.set(6.2, 1.44, 1);
+    sprite.position.set(0, 4.8, 0);
+    sprite.scale.set(4.5, 1.04, 1);
     this.dragonMesh.add(sprite);
 
     this.dragonNameplate = { canvas, ctx, texture, sprite };
@@ -1369,11 +1437,51 @@ export class GameEngine {
     texture.needsUpdate = true;
   }
 
+  applyContenderTheme(group, colorHex = 0x00f0ff) {
+    if (!group) return;
+    const slotColor = new THREE.Color(colorHex);
+    const tintColor = new THREE.Color(0xffffff).lerp(slotColor, 0.16);
+    const humanModel = group.getObjectByName('anim-human-model');
+    if (humanModel) {
+      humanModel.traverse((node) => {
+        if (!node.isMesh || !node.material) return;
+        const materials = Array.isArray(node.material) ? node.material : [node.material];
+        const cloned = materials.map((mat) => {
+          const next = mat.clone();
+          next.color.copy(tintColor);
+          if (next.emissive) {
+            next.emissive.copy(slotColor);
+            next.emissiveIntensity = 0.05;
+          }
+          return next;
+        });
+        node.material = Array.isArray(node.material) ? cloned : cloned[0];
+      });
+    }
+
+    // Subtle floating slot-colored shoulder halo emblem for instant silhouette recognition
+    const existingEmblem = group.getObjectByName('contender-halo-emblem');
+    if (existingEmblem) group.remove(existingEmblem);
+    const haloGeo = new THREE.TorusGeometry(0.28, 0.025, 6, 20);
+    const haloMat = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: 0.85,
+      depthWrite: false,
+    });
+    const halo = new THREE.Mesh(haloGeo, haloMat);
+    halo.name = 'contender-halo-emblem';
+    halo.rotation.x = Math.PI / 2;
+    halo.position.set(0, 2.18, 0);
+    group.add(halo);
+  }
+
   refreshRemoteCharacterModels() {
     if (!this.runner) return;
     for (const remote of this.remotePlayers.values()) {
       const previousGroup = remote.group;
       const group = this.runner.cloneCharacterGroup();
+      this.applyContenderTheme(group, remote.state?.colorHex || 0x00f0ff);
       group.add(remote.label);
       if (remote.groundRing) group.add(remote.groundRing);
       group.position.copy(previousGroup.position);
@@ -2745,30 +2853,30 @@ export class GameEngine {
         }
       });
 
-      // Swirling molten ground ring at ground surface (serves as high-visibility contact aura)
-      const magmaRingGeo = new THREE.RingGeometry(0.4, 1.8, 20);
+      // Thin molten runic ground ring at feet
+      const magmaRingGeo = new THREE.RingGeometry(0.76, 0.98, 24);
       const magmaRingMat = new THREE.MeshBasicMaterial({
-        color: 0xff3300,
+        color: 0xff4411,
         transparent: true,
-        opacity: 0.55,
+        opacity: 0.42,
         side: THREE.DoubleSide,
         depthWrite: false,
       });
       const magmaRing = new THREE.Mesh(magmaRingGeo, magmaRingMat);
       magmaRing.rotation.x = -Math.PI / 2;
-      magmaRing.position.y = -0.96;
+      magmaRing.position.y = -0.94;
       group.add(magmaRing);
       group.userData.groundRing = magmaRing;
     } else {
-      // Tier 1: Aqua Water Zombie - Orbiting water droplets and swirling ground pool
-      const dropletGeo = new THREE.SphereGeometry(0.18, 6, 6);
+      // Tier 1: Aqua Water Zombie - Subtle orbiting water droplets and thin ground ring
+      const dropletGeo = new THREE.SphereGeometry(0.11, 8, 8);
       const dropletMat = new THREE.MeshStandardMaterial({
         color: 0x38bdf8,
         transparent: true,
-        opacity: 0.88,
+        opacity: 0.82,
         emissive: 0x0284c7,
-        emissiveIntensity: 0.9,
-        roughness: 0.1,
+        emissiveIntensity: 0.85,
+        roughness: 0.15,
       });
       for (let i = 0; i < 3; i++) {
         const drop = new THREE.Mesh(dropletGeo, dropletMat);
@@ -2776,18 +2884,18 @@ export class GameEngine {
         orbitingParts.push(drop);
       }
 
-      // Swirling water aura ring at ground surface
-      const waterRingGeo = new THREE.RingGeometry(0.3, 1.5, 20);
+      // Thin water aura ring at feet
+      const waterRingGeo = new THREE.RingGeometry(0.68, 0.88, 24);
       const waterRingMat = new THREE.MeshBasicMaterial({
-        color: 0x00c8ff,
+        color: 0x38bdf8,
         transparent: true,
-        opacity: 0.5,
+        opacity: 0.36,
         side: THREE.DoubleSide,
         depthWrite: false,
       });
       const waterRing = new THREE.Mesh(waterRingGeo, waterRingMat);
       waterRing.rotation.x = -Math.PI / 2;
-      waterRing.position.y = -0.96;
+      waterRing.position.y = -0.94;
       group.add(waterRing);
       group.userData.groundRing = waterRing;
     }
@@ -2891,11 +2999,11 @@ export class GameEngine {
         if (d <= 30) {
           data.orbitingParts.forEach((drop, idx) => {
             if (!drop.visible) drop.visible = true;
-            const angle = elapsedTime * 2.5 + (idx * Math.PI / 2);
-            const orbitRadius = 1.35 + Math.sin(elapsedTime * 3 + idx) * 0.15;
+            const angle = elapsedTime * 2.5 + (idx * Math.PI * 2 / 3);
+            const orbitRadius = 0.92 + Math.sin(elapsedTime * 3 + idx) * 0.1;
             drop.position.set(
               Math.cos(angle) * orbitRadius,
-              0.2 + Math.sin(elapsedTime * 2 + idx) * 0.25,
+              0.15 + Math.sin(elapsedTime * 2 + idx) * 0.22,
               Math.sin(angle) * orbitRadius
             );
           });
@@ -3571,6 +3679,14 @@ export class GameEngine {
     this.scene.background.setHex(this.weatherState.sky);
     this.scene.fog.color.setHex(this.weatherState.fog);
     this.scene.fog.density = this.weatherState.fogDensity;
+
+    if (this.skyDome) {
+      this.skyDome.position.copy(this.camera.position);
+      const uniforms = this.skyDome.material.uniforms;
+      uniforms.uTopColor.value.setHex(this.weatherState.sky);
+      uniforms.uHorizonColor.value.setHex(this.weatherState.horizon ?? this.weatherState.fog);
+      uniforms.uSunGlow.value = this.weatherState.sunGlow ?? 0.5;
+    }
   }
 
   animate() {
@@ -4021,6 +4137,12 @@ export class GameEngine {
         disposeThreeObject(mobGroup);
       }
       this.worldMobs.clear();
+    }
+    if (this.skyDome) {
+      this.scene?.remove(this.skyDome);
+      this.skyDome.geometry?.dispose();
+      this.skyDome.material?.dispose();
+      this.skyDome = null;
     }
     if (this.attackAnimator) this.attackAnimator.destroy();
     if (this.network) this.network.destroy();

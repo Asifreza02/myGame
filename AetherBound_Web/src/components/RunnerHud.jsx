@@ -50,8 +50,8 @@ export function RunnerHudComponent({
 
       {/* Weapon Quick Switcher (Only if multiple weapons) */}
       {weapons.length > 1 && (
-        <div className="hud-panel weapon-switcher-bar">
-          {weapons.map((wId) => {
+        <div className="hud-panel weapon-switcher-bar" role="group" aria-label="Weapons">
+          {weapons.map((wId, idx) => {
             const wDef = WEAPON_DEFINITIONS[wId];
             if (!wDef) return null;
             return (
@@ -60,9 +60,10 @@ export function RunnerHudComponent({
                 type="button"
                 className={`weapon-switch-btn interactive ${wId === equippedWeapon ? 'active' : ''}`}
                 onClick={() => onEquipWeapon && onEquipWeapon(wId)}
-                title={wDef.name}
+                title={`${wDef.name} [${idx + 1}]`}
               >
-                {wDef.icon}
+                <span className="weapon-switch-key">{idx + 1}</span>
+                <span>{wDef.icon}</span>
               </button>
             );
           })}

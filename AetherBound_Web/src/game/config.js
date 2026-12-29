@@ -331,11 +331,12 @@ export const CRAFTING_RECIPES = {
 
 // Fixed daylight keeps the world clearly visible throughout every match.
 export const DAYLIGHT_CONFIG = {
-  sun: 0xfff7e2,
-  sky: 0xa8bdb4,
-  fog: 0xa8bdb4,
-  ambient: 0xd9e8e5,
-  ambientIntensity: 1.25,
-  sunIntensity: 2.0,
+  sun: 0xfff6dd,
+  sky: 0x4f93db,
+  horizon: 0xd4eaf7,
+  fog: 0xbdd9ee,
+  ambient: 0xd9eefa,
+  ambientIntensity: 1.32,
+  sunIntensity: 2.15,
   sunOffset: { x: 70, y: 130, z: 60 },
 };

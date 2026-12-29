@@ -211,8 +211,8 @@ export class RunnerController {
     this.mouseSensitivity = 1.2;
     this.prevMouseX = 0;
     this.prevMouseY = 0;
-    this.cameraDistance = 1.95; // Close orbit distance (near-FPP view, reduced from 6.2)
-    this.cameraHeight = 1.82;   // Eye-level camera height (reduced from 2.6)
+    this.cameraDistance = 2.35; // Close orbit distance (near-FPP over-the-shoulder view)
+    this.cameraHeight = 1.88;   // Eye-level camera height with clean sightline
     this.cameraPitch = 0.05;   // Pitch angle in radians (down < 0, up > 0)
     this.cameraYaw = 0;
     this.isPointerLocked = false;
@@ -1287,7 +1287,7 @@ export class RunnerController {
     // Perpendicular Right unit vector for over-the-shoulder near-FPP alignment
     const rightX = Math.cos(this.cameraYaw);
     const rightZ = -Math.sin(this.cameraYaw);
-    const shoulderOffset = 0.40; // 0.40m offset to right shoulder so character does not occlude the reticle
+    const shoulderOffset = 0.56; // 0.56m offset to right shoulder so character does not occlude the reticle
 
     // Camera orbit positioning:
     // Snug orbit distance close behind character's head/shoulder

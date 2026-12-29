@@ -56,8 +56,8 @@ export class SaboteurController {
     this.mouseSensitivity = 1.2;
     this.prevMouseX = 0;
     this.prevMouseY = 0;
-    this.cameraDistance = 1.95; // Close orbit distance (near-FPP view, reduced from 6.2)
-    this.cameraHeight = 1.82;   // Base eye-level camera height (reduced from 2.6)
+    this.cameraDistance = 2.35; // Close orbit distance (near-FPP over-the-shoulder view)
+    this.cameraHeight = 1.88;   // Base eye-level camera height with clean sightline
     this.cameraPitch = 0.05;   // Pitch angle in radians (down < 0, up > 0)
     this.cameraYaw = 0;
     this.isPointerLocked = false;
@@ -1226,7 +1226,7 @@ export class SaboteurController {
 
     const rightX = Math.cos(this.cameraYaw);
     const rightZ = -Math.sin(this.cameraYaw);
-    const shoulderOffset = 0.40;
+    const shoulderOffset = 0.56;
 
     const horizDist = this.cameraDistance * Math.cos(pitch * 0.45);
     const camX = this.position.x - forwardX * horizDist + rightX * shoulderOffset;
