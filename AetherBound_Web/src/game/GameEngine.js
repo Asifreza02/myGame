@@ -3739,6 +3739,7 @@ export class GameEngine {
         remote.hitReactTimer = Math.max(0, remote.hitReactTimer - dt);
         remote.animator?.update(dt, {
           ...remote.animationState,
+          alive: remote.state?.alive !== false,
           pitch: remote.pitch,
           attackProgress: remote.attackTimer > 0 ? 1 - remote.attackTimer / 0.28 : 0,
           casting: remote.castTimer > 0,

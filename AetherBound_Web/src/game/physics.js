@@ -12,9 +12,11 @@ export class PhysicsSystem {
     if (!character) return;
     const radius = GAME_CONFIG.RUNNER.RADIUS || 0.8;
     const pos = character.position;
+    const wasGrounded = Boolean(character.isGrounded);
 
     // Apply gravity
     character.velocity.y -= GAME_CONFIG.RUNNER.GRAVITY * dt;
+    const fallVelocityBeforeLand = character.velocity.y;
     pos.y += character.velocity.y * dt;
 
     // Check obstacle collisions & damage
@@ -159,13 +161,18 @@ export class PhysicsSystem {
     }
 
     // Resolve terrain after horizontal collision pushes so the feet follow the final position.
+    // Keep downhill traversal planted with slope snapping when previously grounded and not rising.
     const terrainHeight = this.worldManager.getHeightAt(pos.x, pos.z);
-    if (pos.y <= terrainHeight) {
+    const heightAboveTerrain = pos.y - terrainHeight;
+    if (pos.y <= terrainHeight || (wasGrounded && character.velocity.y <= 0.1 && heightAboveTerrain > 0 && heightAboveTerrain < 0.42)) {
       pos.y = terrainHeight;
       character.velocity.y = 0;
       character.isGrounded = true;
+      if (!wasGrounded && typeof character.onLanded === 'function') {
+        character.onLanded(Math.abs(fallVelocityBeforeLand));
+      }
     } else {
-      character.isGrounded = pos.y - terrainHeight < 0.2;
+      character.isGrounded = heightAboveTerrain < 0.16 && character.velocity.y <= 0.5;
     }
 
     // Water wading detection

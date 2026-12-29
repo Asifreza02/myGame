@@ -251,10 +251,16 @@ export class RunnerController {
     };
     this.joystickVector = { x: 0, y: 0 };
 
-    // Animation timers
+    // Animation & responsiveness timers
     this.animTime = 0;
     this.stepTimer = 0;
     this.hitReactTimer = 0;
+    this.moveVelocity = new THREE.Vector2(0, 0);
+    this.coyoteTimer = 0;
+    this.jumpBufferTimer = 0;
+    this.landingDip = 0;
+    this.strideBobPhase = 0;
+    this.bodyYawOffset = 0;
     this.characterModelLoaded = false;
     this.onCharacterModelLoaded = null;
 
@@ -679,20 +685,8 @@ export class RunnerController {
           break;
         case 'Space':
           this.keys.jump = true;
-          // Check for vaulting over low obstacle ahead
-          if (this.physics && !this.isVaulting) {
-            const fwdX = -Math.sin(this.cameraYaw);
-            const fwdZ = -Math.cos(this.cameraYaw);
-            const vaultTarget = this.physics.checkVaultTarget(this.position, fwdX, fwdZ);
-            if (vaultTarget) {
-              this.startVault(vaultTarget);
-              break;
-            }
-          }
-          if (this.isGrounded && !this.isVaulting && !this.isSliding) {
-            this.velocity.y = GAME_CONFIG.RUNNER.JUMP_FORCE + (this.bonusJumpForce || 0);
-            this.isGrounded = false;
-            audio.playJump();
+          if (!e.repeat) {
+            this.triggerJump();
           }
           break;
         case 'ShiftLeft': case 'ShiftRight': this.keys.sprint = true; break;
@@ -902,14 +896,44 @@ export class RunnerController {
       const fwdZ = -Math.cos(this.cameraYaw);
       const vaultTarget = this.physics.checkVaultTarget(this.position, fwdX, fwdZ);
       if (vaultTarget) {
+        this.jumpBufferTimer = 0;
         this.startVault(vaultTarget);
         return;
       }
     }
-    if (this.isGrounded && !this.isVaulting && !this.isSliding) {
-      this.velocity.y = GAME_CONFIG.RUNNER.JUMP_FORCE + (this.bonusJumpForce || 0);
-      this.isGrounded = false;
-      audio.playJump();
+    this.jumpBufferTimer = 0.13; // 130ms jump buffer window
+    if ((this.isGrounded || this.coyoteTimer > 0) && !this.isVaulting && !this.isSliding) {
+      this.executeJump();
+    }
+  }
+
+  executeJump() {
+    this.velocity.y = GAME_CONFIG.RUNNER.JUMP_FORCE + (this.bonusJumpForce || 0);
+    this.isGrounded = false;
+    this.coyoteTimer = 0;
+    this.jumpBufferTimer = 0;
+    audio.playJump();
+    if (this.particles && !this.isInWater) {
+      this.particles.emitDust(this.position, 4);
+    }
+  }
+
+  onLanded(impactSpeed = 0) {
+    this.coyoteTimer = 0.14;
+    if (impactSpeed > 4.5) {
+      this.landingDip = Math.min(0.26, impactSpeed * 0.013);
+    }
+    if (impactSpeed > 8.0) {
+      if (this.isInWater) {
+        audio.playSplash?.();
+        this.particles?.emitWaterSplash?.(this.position, 6);
+      } else {
+        audio.playFootstep?.();
+        this.particles?.emitDust?.(this.position, 5);
+      }
+    }
+    if (this.jumpBufferTimer > 0 && !this.isVaulting && !this.isSliding) {
+      this.executeJump();
     }
   }
 
@@ -1097,7 +1121,29 @@ export class RunnerController {
     if (this.keys.left) inputRight -= 1;
     const isMoving = Math.abs(inputForward) > 0.05 || Math.abs(inputRight) > 0.05;
 
-    this.rotationY = this.cameraYaw + Math.PI;
+    // Coyote time & jump buffer countdown
+    if (this.isGrounded) {
+      this.coyoteTimer = 0.14;
+    } else {
+      this.coyoteTimer = Math.max(0, this.coyoteTimer - dt);
+    }
+    if (this.jumpBufferTimer > 0) {
+      this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
+      if ((this.isGrounded || this.coyoteTimer > 0) && !this.isVaulting && !this.isSliding) {
+        this.executeJump();
+      }
+    }
+    this.landingDip = THREE.MathUtils.lerp(this.landingDip, 0, 1 - Math.exp(-16 * dt));
+
+    // Smooth subtle directional yaw banking when strafing/moving diagonally without attacking
+    const isAimAction = this.knifeSwingTimer > 0 || this.castTimer > 0;
+    let targetYawOffset = 0;
+    if (isMoving && !isAimAction && !this.isSliding) {
+      const strafeWeight = Math.atan2(inputRight, Math.max(0.35, Math.abs(inputForward)));
+      targetYawOffset = THREE.MathUtils.clamp(-strafeWeight * 0.34, -0.34, 0.34) * (inputForward < -0.1 ? -0.6 : 1.0);
+    }
+    this.bodyYawOffset = THREE.MathUtils.lerp(this.bodyYawOffset, targetYawOffset, 1 - Math.exp(-12 * dt));
+    this.rotationY = this.cameraYaw + Math.PI + this.bodyYawOffset;
     this.group.rotation.y = this.rotationY;
 
     // 3. Vaulting Kinematics (Overrides normal traversal while active)
@@ -1117,13 +1163,18 @@ export class RunnerController {
       }
 
       this.velocity.set(0, 0, 0);
+      this.moveVelocity.set(forwardX * GAME_CONFIG.RUNNER.BASE_SPEED * 0.7, forwardZ * GAME_CONFIG.RUNNER.BASE_SPEED * 0.7);
 
       this.animator.update(dt, {
+        alive: this.health > 0,
         grounded: false,
         verticalVelocity: this.velocity.y,
         vaulting: true,
         vaultProgress: progress,
+        speedRatio: 0.75,
         attackProgress: this.knifeSwingTimer > 0 ? 1 - this.knifeSwingTimer / 0.28 : 0,
+        casting: this.castTimer > 0,
+        castProgress: (this.castDuration && this.castTimer > 0) ? (1 - this.castTimer / this.castDuration) : 0,
         hitProgress: this.hitReactTimer > 0 ? 1 - this.hitReactTimer / 0.24 : 0,
       });
 
@@ -1134,7 +1185,9 @@ export class RunnerController {
         this.isVaulting = false;
         this.isGrounded = true;
       }
-      this.updateCamera(forwardX, forwardZ);
+      this.lastForwardX = forwardX;
+      this.lastForwardZ = forwardZ;
+      this.updateCamera(forwardX, forwardZ, dt);
       return;
     }
 
@@ -1157,14 +1210,21 @@ export class RunnerController {
       audio.playTick();
     }
 
-    // 5. Slide Mechanic Execution
+    // 5. Slide Mechanic Execution vs Momentum Locomotion
+    let isSlipperyBiome = false;
+    if (this.worldManager && typeof this.worldManager.getDominantBiome === 'function') {
+      const biome = this.worldManager.getDominantBiome(this.position.x, this.position.z);
+      isSlipperyBiome = Boolean(biome && biome.isSlippery);
+    }
+
     if (this.isSliding) {
       this.slideTimer += dt;
       const progress = this.slideTimer / this.slideDuration;
       const burstSpeed = GAME_CONFIG.RUNNER.SPRINT_SPEED * (GAME_CONFIG.RUNNER.SLIDE_BURST || 1.35) * (1.0 - progress * 0.65);
+      this.moveVelocity.set(this.slideDir.x * burstSpeed, this.slideDir.y * burstSpeed);
 
-      this.position.x += this.slideDir.x * burstSpeed * dt;
-      this.position.z += this.slideDir.y * burstSpeed * dt;
+      this.position.x += this.moveVelocity.x * dt;
+      this.position.z += this.moveVelocity.y * dt;
 
       if (this.particles && Math.random() > 0.4) {
         this.particles.emitDust(this.position, 2);
@@ -1174,61 +1234,80 @@ export class RunnerController {
         this.isSliding = false;
       }
     } else {
-      // 6. Normal Movement
-      let speed = (this.isSprinting ? GAME_CONFIG.RUNNER.SPRINT_SPEED : GAME_CONFIG.RUNNER.BASE_SPEED)
+      // 6. Momentum-driven Ground & Air Locomotion
+      let maxSpeed = (this.isSprinting ? GAME_CONFIG.RUNNER.SPRINT_SPEED : GAME_CONFIG.RUNNER.BASE_SPEED)
         * (this.speedMultiplier || 1.0)
         * (this.weatherSpeedMultiplier || 1.0);
       if (this.isSlowed) {
-        speed *= 0.35;
+        maxSpeed *= 0.35;
       } else if (this.isInWater) {
-        speed *= 0.72;
+        maxSpeed *= 0.72;
+      }
+      if (isSlipperyBiome) {
+        maxSpeed *= 1.2; // +20% glide top speed on ice/snow
       }
 
-      // Phase 3: Ice sliding physics on slippery tundra
-      if (this.worldManager && typeof this.worldManager.getDominantBiome === 'function') {
-        const biome = this.worldManager.getDominantBiome(this.position.x, this.position.z);
-        if (biome && biome.isSlippery) {
-          speed *= 1.25; // +25% glide traction
-        }
-      }
-
+      let targetVelX = 0;
+      let targetVelZ = 0;
       if (isMoving) {
         const len = Math.max(1.0, Math.sqrt(inputForward * inputForward + inputRight * inputRight));
         const normFwd = inputForward / len;
         const normRt = inputRight / len;
-
         const moveX = forwardX * normFwd + rightX * normRt;
         const moveZ = forwardZ * normFwd + rightZ * normRt;
+        // Slight natural reduction when backpedaling
+        const backpedalScale = normFwd < -0.25 ? 0.84 : 1.0;
+        targetVelX = moveX * maxSpeed * backpedalScale;
+        targetVelZ = moveZ * maxSpeed * backpedalScale;
+      }
 
-        this.position.x += moveX * speed * dt;
-        this.position.z += moveZ * speed * dt;
+      const accelRate = this.isGrounded
+        ? (isMoving ? (isSlipperyBiome ? 8.5 : 18.0) : (isSlipperyBiome ? 4.2 : 15.0))
+        : (isMoving ? 6.5 : 1.4);
+      const velBlend = 1 - Math.exp(-accelRate * dt);
+      this.moveVelocity.x = THREE.MathUtils.lerp(this.moveVelocity.x, targetVelX, velBlend);
+      this.moveVelocity.y = THREE.MathUtils.lerp(this.moveVelocity.y, targetVelZ, velBlend);
+      if (!isMoving && this.moveVelocity.lengthSq() < 0.04) {
+        this.moveVelocity.set(0, 0);
+      }
 
-        if (this.isGrounded) {
-          this.stepTimer += dt * (this.isSprinting ? 1.6 : 1.0);
-          if (this.stepTimer > 0.35) {
-            if (this.isInWater) {
-              audio.playSplash();
-              if (this.particles) this.particles.emitWaterSplash(this.position, 6);
-            } else {
-              audio.playFootstep();
-              if (this.isSprinting && this.particles) this.particles.emitDust(this.position, 2);
-            }
-            this.stepTimer = 0;
+      this.position.x += this.moveVelocity.x * dt;
+      this.position.z += this.moveVelocity.y * dt;
+
+      const currentMoveSpeed = this.moveVelocity.length();
+      if (this.isGrounded && currentMoveSpeed > 1.8) {
+        const stepFactor = currentMoveSpeed / GAME_CONFIG.RUNNER.BASE_SPEED;
+        this.stepTimer += dt * stepFactor;
+        this.strideBobPhase += dt * (8.2 + stepFactor * 3.8);
+        if (this.stepTimer > 0.36) {
+          if (this.isInWater) {
+            audio.playSplash();
+            if (this.particles) this.particles.emitWaterSplash(this.position, 6);
+          } else {
+            audio.playFootstep();
+            if (this.isSprinting && this.particles) this.particles.emitDust(this.position, 2);
           }
+          this.stepTimer = 0;
         }
-
       }
     }
 
+    const currentHorizSpeed = this.moveVelocity.length();
+    const speedRatio = currentHorizSpeed / GAME_CONFIG.RUNNER.SPRINT_SPEED;
+    const isEffectivelyMoving = currentHorizSpeed > 0.9 && !this.isSliding;
+
     this.animator.update(dt, {
-      moving: isMoving && !this.isSliding,
-      sprinting: this.isSprinting,
+      alive: this.health > 0,
+      moving: isEffectivelyMoving,
+      sprinting: this.isSprinting || currentHorizSpeed > GAME_CONFIG.RUNNER.BASE_SPEED * 1.15,
+      speedRatio,
       forward: inputForward,
       strafe: inputRight,
       grounded: this.isGrounded,
       verticalVelocity: this.velocity.y,
       sliding: this.isSliding,
       slideProgress: this.slideTimer / this.slideDuration,
+      landingImpact: this.landingDip,
       pitch: this.cameraPitch,
       attackProgress: this.knifeSwingTimer > 0 ? 1 - this.knifeSwingTimer / 0.28 : 0,
       casting: this.castTimer > 0,
@@ -1236,11 +1315,12 @@ export class RunnerController {
       hitProgress: this.hitReactTimer > 0 ? 1 - this.hitReactTimer / 0.24 : 0,
     });
 
-    // Decay horizontal knockback velocity
+    // Frame-rate-independent exponential decay for knockback velocity
     this.position.x += this.velocity.x * dt;
     this.position.z += this.velocity.z * dt;
-    this.velocity.x *= 0.85;
-    this.velocity.z *= 0.85;
+    const knockbackDecay = Math.exp(-10 * dt);
+    this.velocity.x *= knockbackDecay;
+    this.velocity.z *= knockbackDecay;
 
     this.lastForwardX = forwardX;
     this.lastForwardZ = forwardZ;
@@ -1289,6 +1369,21 @@ export class RunnerController {
     const rightZ = -Math.sin(this.cameraYaw);
     const shoulderOffset = 0.56; // 0.56m offset to right shoulder so character does not occlude the reticle
 
+    // Dynamic subtle FOV kick while sprinting/sliding for tactile sense of speed
+    const horizSpeed = this.moveVelocity ? this.moveVelocity.length() : 0;
+    const speedNorm = THREE.MathUtils.clamp(horizSpeed / GAME_CONFIG.RUNNER.SPRINT_SPEED, 0, 1.2);
+    const targetFov = this.isSliding ? 70 : (65 + speedNorm * 4.0);
+    if (Math.abs(this.camera.fov - targetFov) > 0.05) {
+      this.camera.fov = THREE.MathUtils.lerp(this.camera.fov, targetFov, 1 - Math.exp(-8 * Math.min(dt || 0.016, 0.05)));
+      this.camera.updateProjectionMatrix();
+    }
+
+    // Subtle grounded stride bob + landing compression dip
+    const strideBob = (this.isGrounded && !this.isSliding && horizSpeed > 1.5)
+      ? Math.sin(this.strideBobPhase) * 0.028 * Math.min(1, speedNorm)
+      : 0;
+    const slideDrop = this.isSliding ? 0.32 : 0;
+
     // Camera orbit positioning:
     // Snug orbit distance close behind character's head/shoulder
     const horizDist = this.cameraDistance * Math.cos(pitch * 0.45);
@@ -1296,7 +1391,7 @@ export class RunnerController {
     let camZ = this.position.z - forwardZ * horizDist + rightZ * shoulderOffset;
 
     // Pitch height adjustment:
-    let camY = this.position.y + this.cameraHeight - sinPitch * 0.45;
+    let camY = this.position.y + this.cameraHeight - sinPitch * 0.45 + strideBob - this.landingDip - slideDrop;
 
     // Smooth, harmonic camera shake (smooth sine waves instead of violent random position spikes)
     if (this.cameraShake && this.cameraShake.timer > 0) {
@@ -1325,7 +1420,7 @@ export class RunnerController {
     this.camera.position.set(camX, camY, camZ);
 
     // Look target points 35 meters ahead along the player's 3D aim direction from eye level
-    const eyeHeight = 1.70;
+    const eyeHeight = 1.70 - this.landingDip * 0.5 - slideDrop * 0.5;
     const lookDist = 35.0;
     const lookTargetX = this.position.x + aimDirX * lookDist;
     const lookTargetY = this.position.y + eyeHeight + aimDirY * lookDist;
@@ -1336,13 +1431,17 @@ export class RunnerController {
 
   // Get network sync payload
   getState() {
+    const moveSpeed = this.moveVelocity ? this.moveVelocity.length() : 0;
     return {
       x: this.position.x,
       y: this.position.y,
       z: this.position.z,
       ry: this.rotationY,
       pitch: this.cameraPitch || 0,
-      speed: (this.keys.forward || this.keys.backward || this.keys.left || this.keys.right || Math.abs(this.joystickVector.x) > 0.1 || Math.abs(this.joystickVector.y) > 0.1) ? 1 : 0,
+      speed: moveSpeed > 0.9 ? 1 : 0,
+      moveSpeed,
+      isSprinting: this.isSprinting,
+      isSliding: this.isSliding,
       isGrounded: this.isGrounded,
       stamina: this.stamina,
       health: this.health,
@@ -1356,6 +1455,10 @@ export class RunnerController {
     if (st.pitch !== undefined) this.cameraPitch = st.pitch;
     if (st.health !== undefined) this.health = st.health;
     this.velocity.set(0, 0, 0);
+    if (this.moveVelocity) this.moveVelocity.set(0, 0);
+    this.coyoteTimer = 0.14;
+    this.jumpBufferTimer = 0;
+    this.landingDip = 0;
     this.isGrounded = true;
     this.group.position.copy(this.position);
     this.group.rotation.y = this.rotationY;
