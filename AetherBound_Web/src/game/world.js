@@ -133,12 +133,21 @@ export class WorldManager {
         this.environmentModels[entry.category][entry.biome] ||= [];
         this.environmentModels[entry.category][entry.biome].push(entry.model);
       }
-      this.refreshChunkProps();
+      this.pendingPropRefresh = [...this.chunks.keys()];
     });
   }
 
   refreshChunkProps() {
-    for (const [key, chunk] of this.chunks.entries()) {
+    this.pendingPropRefresh = [...this.chunks.keys()];
+  }
+
+  processPendingPropRefreshes(maxPerFrame = 6) {
+    if (!this.pendingPropRefresh || this.pendingPropRefresh.length === 0) return;
+    let processed = 0;
+    while (this.pendingPropRefresh.length > 0 && processed < maxPerFrame) {
+      const key = this.pendingPropRefresh.shift();
+      const chunk = this.chunks.get(key);
+      if (!chunk) continue;
       if (chunk.propsGroup) this.scene.remove(chunk.propsGroup);
       for (const collider of chunk.colliders || []) {
         const colliderIndex = this.colliders.indexOf(collider);
@@ -148,10 +157,13 @@ export class WorldManager {
       const [cx, cz] = key.split(',').map(Number);
       chunk.propsGroup = this.createChunkProps(cx, cz);
       chunk.colliders = chunk.propsGroup ? chunk.propsGroup.userData.colliders : [];
+      processed += 1;
     }
   }
 
   setSeed(newSeed) {
+    if (this.seed === newSeed && this.chunks.size > 0) return;
+    this.pendingPropRefresh = [];
     this.seed = newSeed;
     this.noise = new SimplexNoise(newSeed);
 
@@ -241,6 +253,8 @@ export class WorldManager {
 
   // Update dynamic chunks and distant buildings around active players
   update(focusPositions, time = 0) {
+    this.processPendingPropRefreshes(6);
+
     if (this.barrierTexture && this.barrierMesh) {
       this.barrierTexture.offset.y = -(time * 0.04) % 1;
       this.barrierMesh.material.opacity = 0.28 + Math.sin(time * 2.2) * 0.07;
@@ -256,22 +270,29 @@ export class WorldManager {
       }
     }
 
-    // Throttle chunk and building streaming checks to run at ~3Hz (every 300ms)
-    // Eliminates thousands of key string allocations and set operations every frame!
-    if (time - (this.lastStreamTime || 0) < 0.3) {
+    // Throttle chunk and building streaming checks to ~4Hz (every 250ms)
+    if (this.chunks.size > 0 && time - (this.lastStreamTime || 0) < 0.25) {
       return;
     }
     this.lastStreamTime = time;
 
     const activeChunkKeys = new Set();
     const activeBuildingKeys = new Set();
+    const pendingChunks = [];
+    const pendingBuildings = [];
 
-    // Focus streaming on primary players (player & camera)
-    const primaryPositions = (focusPositions || []).slice(0, 2);
-
-    // 1. Chunks Streaming
-    for (const pos of primaryPositions) {
+    // Deduplicate nearby focus positions (e.g., player & near-FPP camera are ~2m apart)
+    const primaryPositions = [];
+    for (const pos of (focusPositions || []).slice(0, 2)) {
       if (!pos) continue;
+      if (primaryPositions.some((existing) => Math.hypot(existing.x - pos.x, existing.z - pos.z) < 12)) {
+        continue;
+      }
+      primaryPositions.push(pos);
+    }
+
+    // 1. Chunks & Macro Buildings Streaming
+    for (const pos of primaryPositions) {
       const centerCX = Math.floor(pos.x / this.chunkSize);
       const centerCZ = Math.floor(pos.z / this.chunkSize);
 
@@ -285,15 +306,15 @@ export class WorldManager {
           const closestZ = THREE.MathUtils.clamp(0, minZ, minZ + this.chunkSize);
           if (Math.hypot(closestX, closestZ) > GAME_CONFIG.WORLD.RADIUS) continue;
           const key = `${cx},${cz}`;
-          activeChunkKeys.add(key);
-
-          if (!this.chunks.has(key)) {
-            this.createChunk(cx, cz);
+          if (!activeChunkKeys.has(key)) {
+            activeChunkKeys.add(key);
+            if (!this.chunks.has(key)) {
+              pendingChunks.push({ cx, cz, distSq: dx * dx + dz * dz });
+            }
           }
         }
       }
 
-      // 2. Distant Buildings Streaming (Macro Grid)
       const bGrid = this.buildingGridSize;
       const centerBX = Math.floor(pos.x / bGrid);
       const centerBZ = Math.floor(pos.z / bGrid);
@@ -303,12 +324,31 @@ export class WorldManager {
           const bx = centerBX + bdx;
           const bz = centerBZ + bdz;
           const bKey = `${bx},${bz}`;
-          activeBuildingKeys.add(bKey);
-
-          if (!this.buildings.has(bKey)) {
-            this.createBuildingInCell(bx, bz);
+          if (!activeBuildingKeys.has(bKey)) {
+            activeBuildingKeys.add(bKey);
+            if (!this.buildings.has(bKey)) {
+              pendingBuildings.push({ bx, bz, distSq: bdx * bdx + bdz * bdz });
+            }
           }
         }
+      }
+    }
+
+    // Build nearest chunks first; time-slice after initial world load to prevent frame hitches
+    const isInitialLoad = this.chunks.size === 0;
+    const chunkBudget = isInitialLoad ? pendingChunks.length : 4;
+    const buildingBudget = isInitialLoad ? pendingBuildings.length : 2;
+
+    if (pendingChunks.length > 0) {
+      if (!isInitialLoad) pendingChunks.sort((a, b) => a.distSq - b.distSq);
+      for (let i = 0; i < Math.min(chunkBudget, pendingChunks.length); i++) {
+        this.createChunk(pendingChunks[i].cx, pendingChunks[i].cz);
+      }
+    }
+    if (pendingBuildings.length > 0) {
+      if (!isInitialLoad) pendingBuildings.sort((a, b) => a.distSq - b.distSq);
+      for (let i = 0; i < Math.min(buildingBudget, pendingBuildings.length); i++) {
+        this.createBuildingInCell(pendingBuildings[i].bx, pendingBuildings[i].bz);
       }
     }
 

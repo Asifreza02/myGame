@@ -66,12 +66,12 @@ export function isValidRoomCode(code) {
 export function getServerHttpUrl() {
   if (typeof window === 'undefined') return 'http://localhost:3001';
   const pageProtocol = window.location.protocol;
-  const isLocalDevelopment = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+  const isLocalDevPort = ['localhost', '127.0.0.1'].includes(window.location.hostname) || window.location.port === '3000';
   const configured = process.env.NEXT_PUBLIC_GAME_SERVER_URL;
   if (configured) {
     return configured.replace(/^ws(s?):/, 'http$1:');
   }
-  return isLocalDevelopment
+  return isLocalDevPort
     ? `${pageProtocol}//${window.location.hostname}:3001`
     : `${pageProtocol}//${window.location.host}`;
 }

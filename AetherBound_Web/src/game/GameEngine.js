@@ -324,6 +324,15 @@ export class GameEngine {
     this.lastSaboteurSync = 0;
     this.lastStateEmit = 0;
     this.serverStatus = 'WAITING';
+    this.connectionState = preferredRole ? 'connecting' : 'idle';
+    this.dataStalled = false;
+    this.lastSnapshotAt = 0;
+    this.localDragonOrbitAngle = 0;
+    this.pendingPickups = new Map();
+    this.predictedWeaponFires = [];
+    this.predictedSpellCasts = [];
+    this.lastFrameErrorAt = 0;
+    this.lastStallWarningAt = 0;
     this.gameOverTimeout = null;
     this.aiSaboteurPreferredEnabled = true;
 
@@ -346,7 +355,7 @@ export class GameEngine {
     this.pickupMeshes = new Map();
     this.pickups = [];
     this.hazardMeshes = new Map();
-    this.dragonState = { health: 420, maxHealth: 420, alive: true, phase: 'PASSIVE' };
+    this.dragonState = { health: 500, maxHealth: 500, alive: true, phase: 'PASSIVE', flightPhase: 'AERIAL', flightPhaseTimer: 60 };
     this.abilityCooldowns = {};
     this.attackCooldownUntil = 0;
     this.reconRevealUntil = 0;
@@ -950,8 +959,18 @@ export class GameEngine {
   }
 
   initNetwork(preferredRole) {
+    this.connectionState = 'connecting';
+    this.dataStalled = false;
     this.network = new NetworkClient(preferredRole, {
+      onConnected: () => {
+        this.connectionState = 'connected';
+        this.dataStalled = false;
+        this.emitState();
+      },
+
       onInitState: (msg) => {
+        this.connectionState = 'connected';
+        this.dataStalled = false;
         this.serverStatus = msg.status;
         this.playerId = msg.playerId;
         if (msg.room) this.roomCode = msg.room;
@@ -961,7 +980,8 @@ export class GameEngine {
         } else {
           this.setRole('player');
         }
-        if (msg.seed) {
+        // Only regenerate world chunks if the seed actually changed (prevents reconnect freeze!)
+        if (msg.seed && this.worldManager.seed !== msg.seed) {
           this.worldManager.setSeed(msg.seed);
         }
         if (msg.snapshot) this.applyMatchSnapshot(msg.snapshot);
@@ -974,9 +994,29 @@ export class GameEngine {
 
       onDisconnected: () => {
         this.serverStatus = 'RECONNECTING';
-        this.showToast('Connection lost. Reconnecting to your match…');
+        this.connectionState = 'reconnecting';
+        this.dataStalled = false;
+        const now = Date.now();
+        if (now - (this.lastStallWarningAt || 0) > 8000) {
+          this.lastStallWarningAt = now;
+          this.showToast('Connection lost — continuing locally while reconnecting…');
+        }
         this.voiceManager?.reset();
+        this.emitState();
       },
+
+      onConnectionFailed: () => {
+        this.connectionState = 'offline';
+        this.dataStalled = false;
+        this.emitState();
+      },
+
+      onDataStallChange: (stalled) => {
+        this.dataStalled = Boolean(stalled);
+        this.connectionState = stalled ? 'stalled' : 'connected';
+        this.emitState();
+      },
+
       onMatchState: (snapshot) => this.applyMatchSnapshot(snapshot),
       onMatchStarted: (message) => {
         this.serverStatus = 'ACTIVE';
@@ -1134,6 +1174,9 @@ export class GameEngine {
 
   applyMatchSnapshot(snapshot) {
     if (!snapshot || !Array.isArray(snapshot.players)) return;
+    this.lastSnapshotAt = performance.now();
+    this.dataStalled = false;
+    this.connectionState = 'connected';
     this.serverStatus = snapshot.state || this.serverStatus;
     if (snapshot.matchConfig) this.matchConfig = snapshot.matchConfig;
     if (snapshot.room) this.roomCode = snapshot.room;
@@ -1170,7 +1213,12 @@ export class GameEngine {
     for (const player of snapshot.players) {
       if (player.id === this.playerId) {
         if (!this.playerSpawned) {
-          this.runner.setState({ x: player.x, y: player.y, z: player.z, ry: player.ry, health: player.health });
+          const movedLocally =
+            Math.hypot(this.runner.position.x, this.runner.position.z) > 1.5 ||
+            (this.stats?.distanceTraversed || 0) > 1.5;
+          if (!movedLocally) {
+            this.runner.setState({ x: player.x, y: player.y, z: player.z, ry: player.ry, health: player.health });
+          }
           this.playerSpawned = true;
         }
         this.runner.health = player.health;
@@ -1211,7 +1259,7 @@ export class GameEngine {
         this.localPlayerColor = player.color || '#00f0ff';
         this.localPlayerSlot = player.slot ?? 0;
         this.localPlayerName = player.name;
-        if (!player.alive) this.runner.enabled = false;
+        if (player.alive === false) this.runner.enabled = false;
         continue;
       }
       let remote = this.remotePlayers.get(player.id);
@@ -1268,7 +1316,8 @@ export class GameEngine {
           state: player,
           animator: this.runner.createCharacterAnimator(group),
           lastSnapshotPosition: new THREE.Vector3(player.x, player.y, player.z),
-          lastSnapshotAt: snapshotTime,
+          lastSnapshotAt: performance.now(),
+          velocity: new THREE.Vector3(),
           animationState: { grounded: true },
           attackTimer: 0,
           hitReactTimer: 0,
@@ -1298,6 +1347,12 @@ export class GameEngine {
       const movementX = player.x - remote.lastSnapshotPosition.x;
       const movementY = player.y - remote.lastSnapshotPosition.y;
       const movementZ = player.z - remote.lastSnapshotPosition.z;
+      remote.velocity ||= new THREE.Vector3();
+      remote.velocity.set(
+        THREE.MathUtils.clamp(movementX / snapshotDelta, -28, 28),
+        THREE.MathUtils.clamp(movementY / snapshotDelta, -24, 24),
+        THREE.MathUtils.clamp(movementZ / snapshotDelta, -28, 28),
+      );
       const horizontalDistance = Math.hypot(movementX, movementZ);
       const snapshotSpeed = horizontalDistance / snapshotDelta;
       const heading = player.ry || 0;
@@ -1335,17 +1390,10 @@ export class GameEngine {
     if (Array.isArray(snapshot.items)) {
       this.pickups = snapshot.items;
       for (const item of snapshot.items) {
-        if (!item.active) this.pendingPickups?.delete(item.id);
-        let mesh = this.pickupMeshes.get(item.id);
-        if (!mesh) {
-          const terrainY = this.worldManager.getHeightAt(item.x, item.z);
-          mesh = createCollectibleEntity(item, terrainY);
-          mesh.visible = false; // Initialized hidden; animated distance culling will toggle visible
-          this.scene.add(mesh);
-          this.pickupMeshes.set(item.id, mesh);
-        }
         if (!item.active) {
-          mesh.visible = false;
+          this.pendingPickups?.delete(item.id);
+          const mesh = this.pickupMeshes.get(item.id);
+          if (mesh) mesh.visible = false;
         }
       }
     }
@@ -1358,7 +1406,7 @@ export class GameEngine {
     if (this.worldTraps) {
       const activeTraps = new Set((snapshot.traps || []).map((trap) => trap.id));
       for (const [id, mesh] of this.worldTraps) {
-        if (activeTraps.has(id)) continue;
+        if (activeTraps.has(id) || mesh.userData?.isLocalPredicted) continue;
         this.scene.remove(mesh);
         this.worldTraps.delete(id);
       }
@@ -1404,6 +1452,7 @@ export class GameEngine {
       this.dragonBaseY = this.worldManager.getHeightAt(this.dragonState.x, this.dragonState.z) + altitude;
       this.dragonTargetPosition.set(this.dragonState.x, this.dragonBaseY, this.dragonState.z);
       this.dragonTargetYaw = this.dragonState.ry || 0;
+      this.localDragonOrbitAngle = Math.atan2(this.dragonTargetPosition.z, this.dragonTargetPosition.x);
       this.dragonMesh.visible = this.dragonState.alive;
       this.updateDragonTelegraph(this.dragonState.attack);
       this.updateDragonNameplate();
@@ -1432,6 +1481,18 @@ export class GameEngine {
     const d = this.dragonState;
     sprite.visible = Boolean(d.alive);
     if (!d.alive) return;
+
+    const roundedHealth = Math.round(d.health ?? 0);
+    if (
+      this.lastDrawnDragonHealth === roundedHealth &&
+      this.lastDrawnDragonMax === d.maxHealth &&
+      this.lastDrawnDragonFlight === d.flightPhase
+    ) {
+      return;
+    }
+    this.lastDrawnDragonHealth = roundedHealth;
+    this.lastDrawnDragonMax = d.maxHealth;
+    this.lastDrawnDragonFlight = d.flightPhase;
 
     drawDragonNameplate(canvas, ctx, d.health, d.maxHealth, d.flightPhase);
     texture.needsUpdate = true;
@@ -2169,6 +2230,13 @@ export class GameEngine {
       this.network.destroy();
       this.network = null;
     }
+    this.playerSpawned = false;
+    this.lastSnapshotAt = 0;
+    this.dataStalled = false;
+    this.connectionState = 'connecting';
+    this.pendingPickups?.clear();
+    this.predictedWeaponFires = [];
+    this.predictedSpellCasts = [];
     this.initNetwork('player');
     this.setRole('player');
     this.requestPointerLock();
@@ -2383,16 +2451,46 @@ export class GameEngine {
     }
 
     if (def.category === 'defense') {
+      if (!this.network?.connected && this.runner) {
+        this.runner.hasShield = true;
+        this.runner.shieldTimer = 6.0;
+      }
+      if (this.particles && this.runner?.position) {
+        this.particles.emitPowerupBurst(this.runner.position, def.color || 0x55eaff, 18);
+      }
       this.network?.castSpell(ability, this.runner.position, { x: 0, y: 1, z: 0 });
       if (audio.playShield) audio.playShield();
     } else if (def.category === 'heal' || ability === 'REJUVENATION') {
+      if (!this.network?.connected && this.runner) {
+        this.runner.health = Math.min(this.runner.maxHealth || 100, (this.runner.health || 0) + (def.heal || 35));
+      }
+      if (this.particles && this.runner?.position) {
+        this.particles.emitPowerupBurst(this.runner.position, def.color || 0x44ff88, 18);
+      }
       this.network?.castSpell(ability, this.runner.position, { x: 0, y: 1, z: 0 });
       if (audio.playPowerupPickup) audio.playPowerupPickup();
     } else {
       const origin = new THREE.Vector3(this.runner.position.x, this.runner.position.y + 1.2, this.runner.position.z);
       const camDir = new THREE.Vector3();
       this.camera.getWorldDirection(camDir);
-      this.network?.castSpell(ability, origin, camDir);
+      const hitPoint = origin.clone().addScaledVector(camDir, def.range || 55);
+
+      this.attackAnimator?.spawnSpellAttack?.({
+        playerId: this.playerId || 'local-player',
+        powerId: ability,
+        origin: origin.clone(),
+        hitPoint,
+      });
+
+      if (this.network?.connected) {
+        this.predictedSpellCasts ||= [];
+        this.predictedSpellCasts.push({ powerId: ability, at: performance.now() });
+        if (this.predictedSpellCasts.length > 24) {
+          this.predictedSpellCasts.shift();
+        }
+        this.network.castSpell(ability, origin, camDir);
+      }
+
       if (def.color === 0xff4411) audio.playPlasma?.();
       else audio.playSpark?.();
     }
@@ -2501,8 +2599,27 @@ export class GameEngine {
     this.selectedSlotIndex = 0;
     this.selectedPowerId = null;
 
+    const trapDef = TRAP_DEFINITIONS[trapType] || MAGIC_POWERS[trapType];
+    if (this.worldTraps) {
+      const localTrapId = `local-trap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const localTrapMesh = this.createWorldTrapMesh({
+        id: localTrapId,
+        ownerId: this.playerId || 'local-player',
+        trapType,
+        name: trapDef?.name || trapType,
+        x: trapPos.x,
+        y: trapPos.y,
+        z: trapPos.z,
+      });
+      localTrapMesh.userData.isLocalPredicted = true;
+      localTrapMesh.userData.createdAt = performance.now();
+      localTrapMesh.userData.trapType = trapType;
+      this.worldTraps.set(localTrapId, localTrapMesh);
+    }
+
     this.network?.deployTrap(trapType, trapPos);
     audio.playTrapArm();
+    this.showToast(`Placed ${trapDef?.name || 'Magical Trap'}! Arms in 1s.`);
     this.cancelTrapTargeting();
   }
 
@@ -2568,10 +2685,27 @@ export class GameEngine {
   }
 
   handleTrapDeployed(trap) {
+    let replacedLocalPrediction = false;
+    if (trap.ownerId === this.playerId && this.worldTraps) {
+      for (const [existingId, existingMesh] of this.worldTraps) {
+        if (!existingMesh.userData?.isLocalPredicted) continue;
+        if (existingMesh.userData?.trapType !== trap.trapType) continue;
+        const dist = Math.hypot(
+          existingMesh.position.x - trap.x,
+          existingMesh.position.z - trap.z,
+        );
+        if (dist <= 8) {
+          this.scene.remove(existingMesh);
+          this.worldTraps.delete(existingId);
+          replacedLocalPrediction = true;
+          break;
+        }
+      }
+    }
     if (this.worldTraps.has(trap.id)) return;
     const mesh = this.createWorldTrapMesh(trap);
     this.worldTraps.set(trap.id, mesh);
-    if (trap.ownerId === this.playerId) {
+    if (trap.ownerId === this.playerId && !replacedLocalPrediction) {
       this.showToast(`Placed ${trap.name || 'Magical Trap'}! Arms in 1s.`);
     }
   }
@@ -2685,14 +2819,24 @@ export class GameEngine {
   }
 
   spawnSpellTracer(event) {
+    const powerId = event.powerId || 'FIREBALL';
     if (event.playerId === this.playerId) {
+      if (Array.isArray(this.predictedSpellCasts) && this.predictedSpellCasts.length > 0) {
+        const now = performance.now();
+        const idx = this.predictedSpellCasts.findIndex(
+          (entry) => entry.powerId === powerId && now - entry.at < 1500,
+        );
+        if (idx !== -1) {
+          this.predictedSpellCasts.splice(idx, 1);
+          return;
+        }
+      }
       this.runner?.playCastGesture(0.28);
     } else {
       const remote = this.remotePlayers?.get(event.playerId);
       if (remote) remote.castTimer = 0.28;
     }
 
-    const powerId = event.powerId || 'FIREBALL';
     if (powerId === 'LIGHTNING_BOLT') audio.playLaser();
     else if (powerId === 'FIREBALL') audio.playPlasma();
     else audio.playSpark();
@@ -2942,7 +3086,7 @@ export class GameEngine {
     group.userData.isFallback = true;
   }
 
-  updateMobsVisuals(dt, elapsedTime) {
+  updateMobsVisuals(dt, elapsedTime, isStreamSilent = false) {
     if (!this.worldMobs) return;
     const playerPos = this.runner?.position;
     let closestDist = Infinity;
@@ -2954,6 +3098,9 @@ export class GameEngine {
 
       if (data.targetPos) {
         mobGroup.position.lerp(data.targetPos, Math.min(1.0, 8 * dt));
+      }
+      if (isStreamSilent && data.targetYaw !== undefined) {
+        data.targetYaw += Math.sin(elapsedTime * 0.75 + (data.mob?.x || 0)) * 0.35 * dt;
       }
       if (data.targetYaw !== undefined) {
         const yawDelta = Math.atan2(Math.sin(data.targetYaw - mobGroup.rotation.y), Math.cos(data.targetYaw - mobGroup.rotation.y));
@@ -3057,14 +3204,24 @@ export class GameEngine {
   }
 
   spawnWeaponTracer(event) {
+    const weaponId = event.weaponId || 'APPRENTICE_STICK';
     if (event.playerId === this.playerId) {
+      if (Array.isArray(this.predictedWeaponFires) && this.predictedWeaponFires.length > 0) {
+        const now = performance.now();
+        const idx = this.predictedWeaponFires.findIndex(
+          (entry) => entry.weaponId === weaponId && now - entry.at < 1500,
+        );
+        if (idx !== -1) {
+          this.predictedWeaponFires.splice(idx, 1);
+          return;
+        }
+      }
       this.runner?.playCastGesture(0.24);
     } else {
       const remote = this.remotePlayers?.get(event.playerId);
       if (remote) remote.castTimer = 0.24;
     }
 
-    const weaponId = event.weaponId || 'APPRENTICE_STICK';
     const def = WEAPON_DEFINITIONS[weaponId] || MAGIC_STICKS[weaponId] || WEAPON_DEFINITIONS.APPRENTICE_STICK;
 
     if (def.sound === 'laser') audio.playLaser();
@@ -3269,10 +3426,6 @@ export class GameEngine {
 
   attack() {
     if (this.activeRole !== 'player' || this.runner?.health <= 0) return;
-    if (!this.network?.connected) {
-      this.showToast('Connecting to the match server…');
-      return;
-    }
 
     // 1. If actively targeting / placing a trap, confirm trap placement!
     if (this.isPlacingTrap && this.activeTargetingTrap) {
@@ -3310,6 +3463,9 @@ export class GameEngine {
         this.attackAnimator.spawnMeleeSlash(this.runner.position, this.runner.rotationY);
       }
     } else {
+      const remaining = this.attackCooldownUntil - Date.now();
+      if (remaining > 0) return;
+
       if (def.ammo !== Infinity) {
         const currentAmmo = this.playerAmmo[currentWeapon] || 0;
         if (currentAmmo <= 0) {
@@ -3321,8 +3477,6 @@ export class GameEngine {
         this.emitState();
       }
 
-      const remaining = this.attackCooldownUntil - Date.now();
-      if (remaining > 0) return;
       this.attackCooldownUntil = Date.now() + (def.cooldownMs || 350);
 
       if (def.sound === 'spark' || def.id === 'APPRENTICE_STICK') audio.playArcaneSpark();
@@ -3380,7 +3534,25 @@ export class GameEngine {
       const fireDir = targetPoint.clone().sub(origin).normalize();
       const finalDir = fireDir.dot(camDir) > 0.2 ? fireDir : camDir;
 
-      this.network?.fireWeapon(currentWeapon, origin, finalDir);
+      this.attackAnimator?.spawnWeaponAttack?.({
+        playerId: this.playerId || 'local-player',
+        weaponId: currentWeapon,
+        origin: origin.clone(),
+        hitPoint: targetPoint.clone(),
+      });
+
+      if (this.network?.connected) {
+        this.predictedWeaponFires ||= [];
+        this.predictedWeaponFires.push({
+          weaponId: currentWeapon,
+          at: performance.now(),
+        });
+        if (this.predictedWeaponFires.length > 24) {
+          this.predictedWeaponFires.shift();
+        }
+        this.network.fireWeapon(currentWeapon, origin, finalDir);
+      }
+
       this.runner.playCastGesture(0.24);
     }
   }
@@ -3570,6 +3742,12 @@ export class GameEngine {
     this.gameState = 'PLAYING';
     this.gameOverData = null;
     this.damageFlash = 0;
+    this.playerSpawned = false;
+    this.lastSnapshotAt = 0;
+    this.dataStalled = false;
+    this.pendingPickups?.clear();
+    this.predictedWeaponFires = [];
+    this.predictedSpellCasts = [];
     this.toastMessage = null;
     if (this.toastTimeout) {
       clearTimeout(this.toastTimeout);
@@ -3595,7 +3773,7 @@ export class GameEngine {
     };
     this.lastRunnerPosForDist = null;
 
-    if (msg.seed) this.worldManager.setSeed(msg.seed);
+    if (msg.seed && this.worldManager.seed !== msg.seed) this.worldManager.setSeed(msg.seed);
     this.obstacleManager.clear();
     if (this.particles) this.particles.clear();
     if (this.powerUpManager) this.powerUpManager.clear();
@@ -3694,213 +3872,287 @@ export class GameEngine {
 
     const dt = Math.min(this.clock.getDelta(), 0.1);
     const elapsedTime = this.clock.getElapsedTime();
-    this.dragonMixer?.update(dt);
-    if (this.dragonMesh?.visible && Number.isFinite(this.dragonBaseY)) {
-      const isGrounded = this.dragonState?.flightPhase === 'GROUNDED';
-      const dragonLerp = 1 - Math.exp(-dt * (isGrounded ? 5 : 8));
-      this.dragonRenderPosition.lerp(this.dragonTargetPosition, dragonLerp);
-      this.dragonMesh.position.copy(this.dragonRenderPosition);
-      if (!isGrounded) {
-        this.dragonMesh.position.y += Math.sin(elapsedTime * 2.2) * 0.38;
-      } else {
-        this.dragonMesh.position.y += Math.sin(elapsedTime * 1.4) * 0.05;
-      }
-      const yawDelta = Math.atan2(
-        Math.sin(this.dragonTargetYaw - this.dragonMesh.rotation.y),
-        Math.cos(this.dragonTargetYaw - this.dragonMesh.rotation.y),
+    const nowMs = performance.now();
+
+    try {
+      const snapshotAgeMs = this.lastSnapshotAt > 0 ? nowMs - this.lastSnapshotAt : Infinity;
+      const isStreamSilent = this.gameState === 'PLAYING' && (
+        !this.network?.connected ||
+        Boolean(this.dataStalled) ||
+        snapshotAgeMs > 1200
       );
-      this.dragonMesh.rotation.y += yawDelta * dragonLerp;
-      if (this.dragonState?.attack?.type === 'FIRE_BREATH') {
-        this.updateDragonBreathBeam(this.dragonState.attack);
-      }
-    }
-    if (this.dragonBreathBeam?.visible) {
-      const pulse = 0.78 + Math.sin(elapsedTime * 18) * 0.22;
-      this.dragonBreathOuter.material.opacity = 0.28 * pulse;
-      this.dragonBreathInner.material.opacity = 0.45 * pulse;
-    }
 
-    if (this.gameState === 'PLAYING') {
-      this.updateDaylight();
-
-      for (const remote of this.remotePlayers.values()) {
-        if (remote.targetPosition) {
-          const lerpFactor = 1 - Math.exp(-dt * 14);
-          remote.group.position.lerp(remote.targetPosition, lerpFactor);
-          const yawDelta = Math.atan2(
-            Math.sin(remote.targetYaw - remote.group.rotation.y),
-            Math.cos(remote.targetYaw - remote.group.rotation.y)
-          );
-          remote.group.rotation.y += yawDelta * lerpFactor;
+      this.dragonMixer?.update(dt);
+      if (this.dragonMesh?.visible && Number.isFinite(this.dragonBaseY)) {
+        const isGrounded = this.dragonState?.flightPhase === 'GROUNDED';
+        if (isStreamSilent && this.dragonState?.alive && !isGrounded) {
+          this.localDragonOrbitAngle = (this.localDragonOrbitAngle ?? Math.atan2(this.dragonTargetPosition.z, this.dragonTargetPosition.x) ?? 0) + dt * 0.2;
+          const currentRadius = Math.hypot(this.dragonTargetPosition.x, this.dragonTargetPosition.z);
+          const orbitRadius = THREE.MathUtils.clamp(Number.isFinite(currentRadius) && currentRadius > 1 ? currentRadius : 52, 36, 70);
+          const orbitX = Math.cos(this.localDragonOrbitAngle) * orbitRadius;
+          const orbitZ = Math.sin(this.localDragonOrbitAngle) * orbitRadius;
+          const groundH = this.worldManager?.getHeightAt?.(orbitX, orbitZ) ?? 0;
+          this.dragonTargetPosition.set(orbitX, groundH + 5.2, orbitZ);
+          this.dragonTargetYaw = Math.atan2(-Math.sin(this.localDragonOrbitAngle), -Math.cos(this.localDragonOrbitAngle));
         }
-        remote.pitch = THREE.MathUtils.lerp(remote.pitch || 0, remote.targetPitch || 0, 1 - Math.exp(-dt * 12));
-        remote.attackTimer = Math.max(0, remote.attackTimer - dt);
-        remote.castTimer = Math.max(0, (remote.castTimer || 0) - dt);
-        remote.hitReactTimer = Math.max(0, remote.hitReactTimer - dt);
-        remote.animator?.update(dt, {
-          ...remote.animationState,
-          alive: remote.state?.alive !== false,
-          pitch: remote.pitch,
-          attackProgress: remote.attackTimer > 0 ? 1 - remote.attackTimer / 0.28 : 0,
-          casting: remote.castTimer > 0,
-          castProgress: remote.castTimer > 0 ? 1 - remote.castTimer / 0.24 : 0,
-          hitProgress: remote.hitReactTimer > 0 ? 1 - remote.hitReactTimer / 0.24 : 0,
-        });
-      }
 
-      this.obstacleManager.update(dt);
-
-      if (this.worldTraps) {
-        for (const trapGroup of this.worldTraps.values()) {
-          const disc = trapGroup.userData?.discMesh;
-          if (disc) disc.rotation.z += 0.8 * dt;
-          const light = trapGroup.userData?.runeLight;
-          if (light) {
-            light.intensity = 1.2 + Math.sin(elapsedTime * 4) * 0.5;
-          }
-        }
-      }
-
-      this.updateMobsVisuals(dt, elapsedTime);
-
-      if (this.particles) {
-        this.particles.update(dt);
-      }
-
-      if (this.attackAnimator) {
-        this.attackAnimator.update(dt, this.camera);
-      }
-
-      // Update active legacy tracers / VFX
-      for (let i = this.activeTracers.length - 1; i >= 0; i--) {
-        const tracer = this.activeTracers[i];
-        tracer.life -= dt;
-        const progress = Math.max(0, tracer.life / tracer.maxLife);
-        if (tracer.onUpdate) tracer.onUpdate(progress, dt);
-        if (tracer.life <= 0) {
-          this.scene.remove(tracer.mesh);
-          tracer.mesh.geometry?.dispose();
-          tracer.mesh.material?.dispose();
-          this.activeTracers.splice(i, 1);
+        const dragonLerp = 1 - Math.exp(-dt * (isGrounded ? 5 : 8));
+        this.dragonRenderPosition.lerp(this.dragonTargetPosition, dragonLerp);
+        this.dragonMesh.position.copy(this.dragonRenderPosition);
+        if (!isGrounded) {
+          this.dragonMesh.position.y += Math.sin(elapsedTime * 2.2) * 0.38;
         } else {
-          if (tracer.mesh?.material?.opacity !== undefined) {
-            tracer.mesh.material.opacity = progress * (tracer.isPlasma ? 0.95 : 0.85);
-          }
-          if (tracer.isPlasma && tracer.velocity) {
-            tracer.mesh.position.addScaledVector(tracer.velocity, dt);
-          }
+          this.dragonMesh.position.y += Math.sin(elapsedTime * 1.4) * 0.05;
+        }
+        const yawDelta = Math.atan2(
+          Math.sin(this.dragonTargetYaw - this.dragonMesh.rotation.y),
+          Math.cos(this.dragonTargetYaw - this.dragonMesh.rotation.y),
+        );
+        this.dragonMesh.rotation.y += yawDelta * dragonLerp;
+        if (!isStreamSilent && this.dragonState?.attack?.type === 'FIRE_BREATH') {
+          this.updateDragonBreathBeam(this.dragonState.attack);
+        } else if (isStreamSilent && this.dragonBreathBeam?.visible) {
+          this.dragonBreathBeam.visible = false;
         }
       }
+      if (this.dragonBreathBeam?.visible) {
+        const pulse = 0.78 + Math.sin(elapsedTime * 18) * 0.22;
+        this.dragonBreathOuter.material.opacity = 0.28 * pulse;
+        this.dragonBreathInner.material.opacity = 0.45 * pulse;
+      }
 
-      if (this.activeRole === 'player' && this.runner.health > 0) {
-        this.runner.weatherSpeedMultiplier = this.weatherState.movementMultiplier;
-        this.runner.update(dt);
-        this.physics.updateCharacterPhysics(this.runner, dt);
-        this.runner.finalizeTransform(dt);
+      if (this.gameState === 'PLAYING') {
+        this.updateDaylight();
 
-        // Update aim targeting and aim assist
-        this.updateTargetingAndAimAssist(dt);
-        this.updateTrapTargeting(dt);
-
-        if (this.lastRunnerPosForDist) {
-          const dx = this.runner.position.x - this.lastRunnerPosForDist.x;
-          const dz = this.runner.position.z - this.lastRunnerPosForDist.z;
-          const moveDist = Math.sqrt(dx * dx + dz * dz);
-          if (moveDist > 0.01 && moveDist < 6.0) {
-            this.stats.distanceTraversed += moveDist;
+        for (const remote of this.remotePlayers.values()) {
+          const packetAgeMs = remote.lastSnapshotAt ? nowMs - remote.lastSnapshotAt : 0;
+          if (packetAgeMs <= 350 && remote.velocity) {
+            remote.targetPosition.x += remote.velocity.x * dt;
+            remote.targetPosition.z += remote.velocity.z * dt;
           }
-        } else {
-          this.lastRunnerPosForDist = new THREE.Vector3();
+          const isStaleRemote = packetAgeMs > 450;
+
+          if (remote.targetPosition) {
+            const lerpFactor = 1 - Math.exp(-dt * 14);
+            remote.group.position.lerp(remote.targetPosition, lerpFactor);
+            const yawDelta = Math.atan2(
+              Math.sin(remote.targetYaw - remote.group.rotation.y),
+              Math.cos(remote.targetYaw - remote.group.rotation.y)
+            );
+            remote.group.rotation.y += yawDelta * lerpFactor;
+          }
+          remote.pitch = THREE.MathUtils.lerp(remote.pitch || 0, remote.targetPitch || 0, 1 - Math.exp(-dt * 12));
+          remote.attackTimer = Math.max(0, remote.attackTimer - dt);
+          remote.castTimer = Math.max(0, (remote.castTimer || 0) - dt);
+          remote.hitReactTimer = Math.max(0, remote.hitReactTimer - dt);
+          const animState = isStaleRemote
+            ? { ...remote.animationState, moving: false, sprinting: false, forward: 0, strafe: 0 }
+            : remote.animationState;
+          remote.animator?.update(dt, {
+            ...animState,
+            alive: remote.state?.alive !== false,
+            pitch: remote.pitch,
+            attackProgress: remote.attackTimer > 0 ? 1 - remote.attackTimer / 0.28 : 0,
+            casting: remote.castTimer > 0,
+            castProgress: remote.castTimer > 0 ? 1 - remote.castTimer / 0.24 : 0,
+            hitProgress: remote.hitReactTimer > 0 ? 1 - remote.hitReactTimer / 0.24 : 0,
+          });
         }
-        this.lastRunnerPosForDist.copy(this.runner.position);
 
-        if (elapsedTime - this.lastNetworkSync > 0.05) {
-          this.lastNetworkSync = elapsedTime;
-          this.network.sendPlayerMove(this.runner.getState());
+        this.obstacleManager.update(dt);
+
+        if (this.worldTraps) {
+          const predictedTtlMs = isStreamSilent ? 30000 : 4000;
+          for (const [trapId, trapGroup] of this.worldTraps) {
+            if (trapGroup.userData?.isLocalPredicted && (nowMs - (trapGroup.userData.createdAt || 0) > predictedTtlMs)) {
+              this.scene.remove(trapGroup);
+              this.worldTraps.delete(trapId);
+              continue;
+            }
+            const disc = trapGroup.userData?.discMesh;
+            if (disc) disc.rotation.z += 0.8 * dt;
+            const light = trapGroup.userData?.runeLight;
+            if (light) {
+              light.intensity = 1.2 + Math.sin(elapsedTime * 4) * 0.5;
+            }
+          }
         }
 
-        // High-performance distance-culled pickups update (throttled to 12Hz, avoids looping 700+ meshes at 60fps)
-        if (!this.lastPickupCheck || elapsedTime - this.lastPickupCheck > 0.08) {
-          this.lastPickupCheck = elapsedTime;
-          const px = this.runner.position.x;
-          const pz = this.runner.position.z;
-          const cullDistSq = 55 * 55; // 55m culling radius
-          const collectDistSq = 2.8 * 2.8;
+        this.updateMobsVisuals(dt, elapsedTime, isStreamSilent);
 
-          this.nearbyVisiblePickups = [];
-          for (let i = 0; i < this.pickups.length; i++) {
-            const item = this.pickups[i];
-            if (!item.active) continue;
-            const dx = item.x - px;
-            const dz = item.z - pz;
-            const distSq = dx * dx + dz * dz;
+        if (this.particles) {
+          this.particles.update(dt);
+        }
 
-            if (distSq < collectDistSq && !this.pendingPickups?.has(item.id)) {
-              this.pendingPickups ||= new Set();
-              this.pendingPickups.add(item.id);
-              this.network.collectItem(item.id);
+        if (this.attackAnimator) {
+          this.attackAnimator.update(dt, this.camera);
+        }
+
+        // Update active legacy tracers / VFX
+        for (let i = this.activeTracers.length - 1; i >= 0; i--) {
+          const tracer = this.activeTracers[i];
+          tracer.life -= dt;
+          const progress = Math.max(0, tracer.life / tracer.maxLife);
+          if (tracer.onUpdate) tracer.onUpdate(progress, dt);
+          if (tracer.life <= 0) {
+            this.scene.remove(tracer.mesh);
+            tracer.mesh.geometry?.dispose();
+            tracer.mesh.material?.dispose();
+            this.activeTracers.splice(i, 1);
+          } else {
+            if (tracer.mesh?.material?.opacity !== undefined) {
+              tracer.mesh.material.opacity = progress * (tracer.isPlasma ? 0.95 : 0.85);
+            }
+            if (tracer.isPlasma && tracer.velocity) {
+              tracer.mesh.position.addScaledVector(tracer.velocity, dt);
+            }
+          }
+        }
+
+        if (this.activeRole === 'player' && this.runner.health > 0) {
+          this.runner.weatherSpeedMultiplier = this.weatherState.movementMultiplier;
+          this.runner.update(dt);
+          this.physics.updateCharacterPhysics(this.runner, dt);
+          this.runner.finalizeTransform(dt);
+
+          // Update aim targeting and aim assist
+          this.updateTargetingAndAimAssist(dt);
+          this.updateTrapTargeting(dt);
+
+          if (this.lastRunnerPosForDist) {
+            const dx = this.runner.position.x - this.lastRunnerPosForDist.x;
+            const dz = this.runner.position.z - this.lastRunnerPosForDist.z;
+            const moveDist = Math.sqrt(dx * dx + dz * dz);
+            if (moveDist > 0.01 && moveDist < 6.0) {
+              this.stats.distanceTraversed += moveDist;
+            }
+          } else {
+            this.lastRunnerPosForDist = new THREE.Vector3();
+          }
+          this.lastRunnerPosForDist.copy(this.runner.position);
+
+          if (elapsedTime - this.lastNetworkSync > 0.05) {
+            this.lastNetworkSync = elapsedTime;
+            this.network?.sendPlayerMove?.(this.runner.getState());
+          }
+
+          // High-performance distance-culled pickups update (throttled to 12Hz, lazily instantiates nearby meshes)
+          if (!this.lastPickupCheck || elapsedTime - this.lastPickupCheck > 0.08) {
+            this.lastPickupCheck = elapsedTime;
+            if (this.pendingPickups instanceof Map) {
+              for (const [pendingId, expiresAt] of this.pendingPickups) {
+                if (nowMs >= expiresAt) this.pendingPickups.delete(pendingId);
+              }
+            } else {
+              this.pendingPickups = new Map();
             }
 
-            const mesh = this.pickupMeshes.get(item.id);
-            if (mesh) {
-              if (distSq <= cullDistSq) {
-                mesh.visible = true;
-                this.nearbyVisiblePickups.push(mesh);
-              } else {
+            const px = this.runner.position.x;
+            const pz = this.runner.position.z;
+            const cullDistSq = 55 * 55; // 55m visibility culling radius
+            const createDistSq = 75 * 75; // 75m lazy instantiation radius
+            const collectDistSq = 2.8 * 2.8;
+            let createdThisTick = 0;
+
+            this.nearbyVisiblePickups = [];
+            for (let i = 0; i < this.pickups.length; i++) {
+              const item = this.pickups[i];
+              if (!item.active) continue;
+              const dx = item.x - px;
+              const dz = item.z - pz;
+              const distSq = dx * dx + dz * dz;
+
+              let mesh = this.pickupMeshes.get(item.id);
+              if (!mesh && distSq <= createDistSq && createdThisTick < 12) {
+                const terrainY = this.worldManager.getHeightAt(item.x, item.z);
+                mesh = createCollectibleEntity(item, terrainY);
                 mesh.visible = false;
+                this.scene.add(mesh);
+                this.pickupMeshes.set(item.id, mesh);
+                createdThisTick++;
+              }
+
+              if (distSq < collectDistSq && !this.pendingPickups.has(item.id)) {
+                if (this.network?.connected) {
+                  this.pendingPickups.set(item.id, nowMs + 2500);
+                  this.network.collectItem(item.id);
+                } else {
+                  item.active = false;
+                  if (mesh) mesh.visible = false;
+                  audio.playPowerupPickup?.();
+                  this.stats.resourcesCollected += 1;
+                  if (this.particles && mesh) {
+                    const def = ITEM_DEFINITIONS[item.type] || RESOURCE_DEFINITIONS[item.type];
+                    this.particles.emitPowerupBurst(mesh.position, def?.color || 0x55eaff, 16);
+                  }
+                }
+              }
+
+              if (mesh) {
+                if (item.active && distSq <= cullDistSq) {
+                  mesh.visible = true;
+                  this.nearbyVisiblePickups.push(mesh);
+                } else {
+                  mesh.visible = false;
+                }
               }
             }
           }
-        }
 
-        // Animate only the nearby visible pickups (drops active mesh updates from 743 to ~20)
-        if (this.nearbyVisiblePickups && this.nearbyVisiblePickups.length > 0) {
-          for (let i = 0; i < this.nearbyVisiblePickups.length; i++) {
-            updateCollectibleEntity(this.nearbyVisiblePickups[i], dt, elapsedTime);
+          // Animate only the nearby visible pickups (drops active mesh updates from 743 to ~20)
+          if (this.nearbyVisiblePickups && this.nearbyVisiblePickups.length > 0) {
+            for (let i = 0; i < this.nearbyVisiblePickups.length; i++) {
+              updateCollectibleEntity(this.nearbyVisiblePickups[i], dt, elapsedTime);
+            }
           }
-        }
 
-        // 1km World Boundary Proximity Warning
-        const px = this.runner.position.x;
-        const pz = this.runner.position.z;
-        const playerRadiusSq = px * px + pz * pz;
-        if (playerRadiusSq > 940 * 940) {
-          const playerRadius = Math.sqrt(playerRadiusSq);
-          const distRemaining = Math.max(0, Math.round(1000 - playerRadius));
-          if (!this.lastBoundaryWarningAt || Date.now() - this.lastBoundaryWarningAt > 4000) {
-            this.showToast(`⚠ APPROACHING 1KM WORLD BARRIER (${distRemaining}m to boundary)`);
-            this.lastBoundaryWarningAt = Date.now();
-          }
-        }
-      } else {
-        this.updateTargetingAndAimAssist(dt);
-        if (this.runner.health > 0) this.physics.updateCharacterPhysics(this.runner, dt);
-        this.runner.group.position.copy(this.runner.position);
-        this.runner.group.rotation.y = this.runner.rotationY;
-        if (this.runner.health <= 0) {
-          this.runner.group.visible = false;
-          const target = [...this.remotePlayers.values()].find((entry) => entry.state.alive);
-          if (target) {
-            const { x, y, z } = target.group.position;
-            const yaw = target.group.rotation.y;
-            this.camera.position.set(x + Math.sin(yaw) * 7, y + 4, z + Math.cos(yaw) * 7);
-            this.camera.lookAt(x, y + 1.1, z);
+          // 1km World Boundary Proximity Warning
+          const px = this.runner.position.x;
+          const pz = this.runner.position.z;
+          const playerRadiusSq = px * px + pz * pz;
+          if (playerRadiusSq > 940 * 940) {
+            const playerRadius = Math.sqrt(playerRadiusSq);
+            const distRemaining = Math.max(0, Math.round(1000 - playerRadius));
+            if (!this.lastBoundaryWarningAt || Date.now() - this.lastBoundaryWarningAt > 4000) {
+              this.showToast(`⚠ APPROACHING 1KM WORLD BARRIER (${distRemaining}m to boundary)`);
+              this.lastBoundaryWarningAt = Date.now();
+            }
           }
         } else {
-          this.runner.group.visible = true;
+          this.updateTargetingAndAimAssist(dt);
+          if (this.runner.health > 0) this.physics.updateCharacterPhysics(this.runner, dt);
+          this.runner.group.position.copy(this.runner.position);
+          this.runner.group.rotation.y = this.runner.rotationY;
+          if (this.runner.health <= 0) {
+            this.runner.group.visible = false;
+            const target = [...this.remotePlayers.values()].find((entry) => entry.state.alive);
+            if (target) {
+              const { x, y, z } = target.group.position;
+              const yaw = target.group.rotation.y;
+              this.camera.position.set(x + Math.sin(yaw) * 7, y + 4, z + Math.cos(yaw) * 7);
+              this.camera.lookAt(x, y + 1.1, z);
+            }
+          } else {
+            this.runner.group.visible = true;
+          }
+        }
+
+        this.saboteur.mesh.visible = false;
+        if (!this.worldFocusPositions) {
+          this.worldFocusPositions = [this.runner.position, this.camera.position];
+        }
+        this.worldManager.update(this.worldFocusPositions, elapsedTime);
+
+        // Throttle React state emission to ~10Hz (every 100ms) to eliminate React re-render thrashing
+        if (elapsedTime - this.lastStateEmit > 0.1) {
+          this.lastStateEmit = elapsedTime;
+          this.emitState();
         }
       }
-
-      this.saboteur.mesh.visible = false;
-      if (!this.worldFocusPositions) {
-        this.worldFocusPositions = [this.runner.position, this.camera.position];
-      }
-      this.worldManager.update(this.worldFocusPositions, elapsedTime);
-
-      // Throttle React state emission to ~10Hz (every 100ms) to eliminate React re-render thrashing
-      if (elapsedTime - this.lastStateEmit > 0.1) {
-        this.lastStateEmit = elapsedTime;
-        this.emitState();
+    } catch (err) {
+      if (nowMs - (this.lastFrameErrorAt || 0) > 5000) {
+        this.lastFrameErrorAt = nowMs;
+        console.warn('[GameEngine] Frame update recovered from error:', err);
       }
     }
 
@@ -4077,6 +4329,8 @@ export class GameEngine {
       aiEnabled: Boolean(this.aiSaboteur && this.aiSaboteur.enabled),
       humanSaboteurAvailable: this.isHumanSaboteurAvailable(),
       voiceState: this.voiceState,
+      connectionState: this.connectionState || 'connecting',
+      dataStalled: Boolean(this.dataStalled),
     };
 
     this.onStateChange(snapshot);

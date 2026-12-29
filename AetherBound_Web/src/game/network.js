@@ -13,6 +13,10 @@ export class NetworkClient {
     this.reconnectAttempts = 0;
     this.reconnectTimeout = null;
     this.connectTimeout = null;
+    this.connectWatchdog = null;
+    this.heartbeatWatchdog = null;
+    this.lastMessageAt = 0;
+    this.dataStalled = false;
     this.isDestroyed = false;
     this.connectionWarningShown = false;
     this.attackSequence = 0;
@@ -46,13 +50,60 @@ export class NetworkClient {
     }
   }
 
+  resolveServerUrl() {
+    const pageProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const isLocalDevPort = ['localhost', '127.0.0.1'].includes(window.location.hostname) || window.location.port === '3000';
+    return process.env.NEXT_PUBLIC_GAME_SERVER_URL ||
+      (isLocalDevPort ? `${pageProtocol}//${window.location.hostname}:3001` : `${pageProtocol}//${window.location.host}`);
+  }
+
+  clearWatchdogs() {
+    if (this.connectWatchdog) {
+      clearTimeout(this.connectWatchdog);
+      this.connectWatchdog = null;
+    }
+    if (this.heartbeatWatchdog) {
+      clearInterval(this.heartbeatWatchdog);
+      this.heartbeatWatchdog = null;
+    }
+  }
+
+  startWatchdogs(ws) {
+    this.clearWatchdogs();
+
+    // Abort hanging WebSocket handshake if server is unreachable
+    this.connectWatchdog = setTimeout(() => {
+      this.connectWatchdog = null;
+      if (!this.isDestroyed && this.ws === ws && ws.readyState === WebSocket.CONNECTING) {
+        try { ws.close(); } catch (_) {}
+      }
+    }, 5500);
+
+    // Detect silent/stalled streams without blocking local game loop
+    this.heartbeatWatchdog = setInterval(() => {
+      if (this.isDestroyed || this.ws !== ws) return;
+      if (!this.connected) return;
+      const silentMs = Date.now() - (this.lastMessageAt || 0);
+      if (silentMs > 3000 && !this.dataStalled) {
+        this.dataStalled = true;
+        this.callbacks.onDataStallChange?.(true);
+      }
+      // If half-open socket is completely silent for >12s, recycle it cleanly in background
+      if (silentMs > 12000) {
+        this.lastMessageAt = Date.now();
+        try { ws.close(4000, 'Stream stalled'); } catch (_) {}
+      }
+    }, 1000);
+  }
+
   connect() {
     if (this.isDestroyed) return;
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
 
-    const pageProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const isLocalDevelopment = ['localhost', '127.0.0.1'].includes(window.location.hostname);
-    const serverUrl = process.env.NEXT_PUBLIC_GAME_SERVER_URL ||
-      (isLocalDevelopment ? `${pageProtocol}//localhost:3001` : `${pageProtocol}//${window.location.host}`);
+    const serverUrl = this.resolveServerUrl();
     const wsUrl = new URL(serverUrl);
     wsUrl.searchParams.set('room', this.room);
     wsUrl.searchParams.set('mode', this.matchConfig.mode || 'ffa');
@@ -62,19 +113,39 @@ export class NetworkClient {
     const resolvedName = this.playerName || (typeof window !== 'undefined' ? (new URLSearchParams(window.location.search).get('name') || localStorage.getItem('aetherbound_player_name')) : '');
     if (resolvedName) wsUrl.searchParams.set('name', resolvedName);
 
-    const ws = new WebSocket(wsUrl);
+    let ws;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch (err) {
+      console.warn('WebSocket creation failed, continuing offline & retrying:', err);
+      this.scheduleReconnect();
+      return;
+    }
     this.ws = ws;
+    this.startWatchdogs(ws);
 
     ws.onopen = () => {
       if (this.isDestroyed || this.ws !== ws) return;
+      if (this.connectWatchdog) {
+        clearTimeout(this.connectWatchdog);
+        this.connectWatchdog = null;
+      }
       this.connected = true;
+      this.lastMessageAt = Date.now();
+      this.dataStalled = false;
       this.reconnectAttempts = 0;
       this.connectionWarningShown = false;
+      this.callbacks.onDataStallChange?.(false);
       if (this.callbacks.onConnected) this.callbacks.onConnected();
     };
 
     ws.onmessage = (event) => {
       if (this.isDestroyed || this.ws !== ws) return;
+      this.lastMessageAt = Date.now();
+      if (this.dataStalled) {
+        this.dataStalled = false;
+        this.callbacks.onDataStallChange?.(false);
+      }
       try {
         const msg = JSON.parse(event.data);
         this.handleMessage(msg);
@@ -85,26 +156,39 @@ export class NetworkClient {
 
     ws.onclose = () => {
       if (this.isDestroyed || this.ws !== ws) return;
+      this.clearWatchdogs();
+      const wasConnected = this.connected;
       this.connected = false;
-      if (this.callbacks.onDisconnected) this.callbacks.onDisconnected();
-      this.reconnectAttempts++;
-      const delay = Math.min(15_000, 1_000 * (2 ** Math.min(this.reconnectAttempts, 4))) + Math.floor(Math.random() * 500);
-      this.reconnectTimeout = setTimeout(() => {
-        this.reconnectTimeout = null;
-        this.connect();
-      }, delay);
+      this.dataStalled = false;
+      if (wasConnected && this.callbacks.onDisconnected) {
+        this.callbacks.onDisconnected();
+      } else if (!wasConnected && this.callbacks.onConnectionFailed) {
+        this.callbacks.onConnectionFailed();
+      }
+      this.scheduleReconnect();
     };
 
     ws.onerror = () => {
       if (!this.isDestroyed && this.ws === ws && !this.connectionWarningShown) {
-        console.warn(`Could not connect to game server at ${wsUrl}. Check that it is running; retrying.`);
+        console.warn(`Could not connect to game server at ${wsUrl}. Continuing locally while retrying.`);
         this.connectionWarningShown = true;
       }
     };
   }
 
+  scheduleReconnect() {
+    if (this.isDestroyed || this.reconnectTimeout) return;
+    this.reconnectAttempts++;
+    const delay = Math.min(12_000, 1_000 * (2 ** Math.min(this.reconnectAttempts, 3))) + Math.floor(Math.random() * 400);
+    this.reconnectTimeout = setTimeout(() => {
+      this.reconnectTimeout = null;
+      this.connect();
+    }, delay);
+  }
+
   destroy() {
     this.isDestroyed = true;
+    this.clearWatchdogs();
     if (this.connectTimeout) {
       clearTimeout(this.connectTimeout);
       this.connectTimeout = null;
@@ -114,12 +198,13 @@ export class NetworkClient {
       this.reconnectTimeout = null;
     }
     this.connected = false;
+    this.dataStalled = false;
     if (this.ws) {
       this.ws.onclose = null;
       this.ws.onerror = null;
       this.ws.onmessage = null;
       this.ws.onopen = null;
-      this.ws.close();
+      try { this.ws.close(); } catch (_) {}
       this.ws = null;
     }
   }
@@ -262,9 +347,13 @@ export class NetworkClient {
   }
 
   send(data) {
-    if (this.connected && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(data));
-      return true;
+    if (this.connected && this.ws?.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify(data));
+        return true;
+      } catch (_) {
+        return false;
+      }
     }
     return false;
   }

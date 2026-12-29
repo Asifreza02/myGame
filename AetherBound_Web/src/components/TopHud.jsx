@@ -20,6 +20,8 @@ export function TopHudComponent({
   matchConfig = {},
   toastMessage = null,
   voiceState = {},
+  connectionState = 'connecting',
+  dataStalled = false,
   onToggleVoiceMute,
   onToggleVoiceDeafen,
   onTogglePushToTalk,
@@ -31,12 +33,24 @@ export function TopHudComponent({
   const alive = playerCounts.alive ?? playerCounts.total ?? 1;
   const maxPlayers = matchConfig.maxPlayers || playerCounts.max || 5;
   const { biome, todName, todClass } = environment;
-  const dragonHealth = Math.max(0, dragon.health ?? 300);
-  const dragonMaxHealth = dragon.maxHealth ?? 300;
+  const dragonHealth = Math.max(0, dragon.health ?? 500);
+  const dragonMaxHealth = dragon.maxHealth ?? 500;
   const dragonHealthPct = dragonMaxHealth > 0 ? (dragonHealth / dragonMaxHealth) * 100 : 0;
   const modeName = matchConfig.modeName || (matchConfig.mode === 'dragon-hunt'
     ? 'DRAGON HUNT'
     : matchConfig.mode === 'solo' ? 'SOLO' : 'FFA');
+
+  const isSyncDegraded = Boolean(dataStalled || (connectionState && connectionState !== 'connected'));
+  const syncLabel = connectionState === 'offline'
+    ? 'OFFLINE PLAY'
+    : (dataStalled || connectionState === 'stalled' || connectionState === 'reconnecting')
+      ? 'RECONNECTING'
+      : 'SYNCING';
+  const syncTitle = connectionState === 'offline'
+    ? 'Match server unreachable — continuing uninterrupted in local play'
+    : (dataStalled || connectionState === 'stalled' || connectionState === 'reconnecting')
+      ? 'Waiting on server stream — gameplay continues uninterrupted'
+      : 'Connecting to match server — gameplay continues uninterrupted';
 
   return (
     <>
@@ -58,6 +72,19 @@ export function TopHudComponent({
           <span className="role-tag player">⚔️</span>
           {biome && <span className="biome-tag desktop-only" title={biome.name}>🌲 {biome.name.split(' ')[0]}</span>}
         </div>
+
+        {/* Non-blocking Network Sync / Offline Play Pill */}
+        {isSyncDegraded && (
+          <div
+            id="network-sync-pill"
+            className={`hud-panel hud-sync-pill ${connectionState === 'offline' ? 'offline' : 'reconnecting'}`}
+            title={syncTitle}
+            aria-live="polite"
+          >
+            <span className="sync-dot" aria-hidden="true" />
+            <span className="sync-label">{syncLabel}</span>
+          </div>
+        )}
 
         {/* Weather Indicator */}
         <div className="hud-panel weather-panel" title={`${todName || 'Clear Skies'} (${environment.weather?.secondsUntilChange || 0}s remaining)`}>
